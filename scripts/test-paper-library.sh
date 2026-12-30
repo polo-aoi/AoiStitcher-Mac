@@ -29,6 +29,8 @@ xcrun swiftc -parse-as-library -swift-version 5 -default-isolation MainActor \
     -enable-upcoming-feature MemberImportVisibility \
     -enable-upcoming-feature NonisolatedNonsendingByDefault \
     -target "$(uname -m)-apple-macos14.6" \
+    "$paper_project_root/AoiStitcher/AppAppearance.swift" \
+    "$paper_project_root/AoiStitcher/AppFilePanels.swift" \
     "$paper_project_root/AoiStitcher/PaperLibrary.swift" \
     "$paper_project_root/AoiStitcher/PaperLibraryDragInteraction.swift" \
     "$paper_project_root/Tests/PaperLibraryRegressionTests.swift" \

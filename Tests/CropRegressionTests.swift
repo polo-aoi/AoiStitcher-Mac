@@ -141,6 +141,7 @@ enum CropRegressionTests {
         store.resizeCrop(from: store.state, handle: .bottomRight, delta: CGPoint(x: -200, y: -150), minimum: 24, keepAspect: false)
         let view = CropCanvasView(frame: CGRect(x: 0, y: 0, width: 1000, height: 800))
         let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         window.contentView = view; view.store = store; view.resetViewport()
         let scale = min(920.0 / 600, 700.0 / 400)
         let origin = CGPoint(x: 500 - 200 * scale, y: 400 - 125 * scale)

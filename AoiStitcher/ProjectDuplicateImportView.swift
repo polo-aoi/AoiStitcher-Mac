@@ -54,7 +54,7 @@ struct ProjectDuplicateImportView: View {
                 Button(ProjectDuplicateResolution.overwrite.title) {
                     resolve(.overwrite)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.appPrimary)
                 Button(ProjectDuplicateResolution.keepBoth.title) {
                     resolve(.keepBoth)
                 }

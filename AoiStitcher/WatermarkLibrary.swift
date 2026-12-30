@@ -3,11 +3,14 @@ import Combine
 import Foundation
 import ImageIO
 
-struct WatermarkLibraryItem: Identifiable, Codable, Equatable {
+nonisolated struct WatermarkLibraryItem: Identifiable, Codable, Equatable, Sendable {
     var id: UUID
     var name: String
     var note: String
     var fileName: String
+    var fileID: String?
+    var revision: String?
+    var folder: String { (fileName as NSString).deletingLastPathComponent }
     /// Used only to make migration from the former single-watermark file idempotent.
     var legacySourceIdentifier: String?
 
@@ -24,33 +27,136 @@ struct WatermarkLibraryItem: Identifiable, Codable, Equatable {
 @MainActor
 final class WatermarkLibraryStore: ObservableObject {
     static let shared = WatermarkLibraryStore()
-
-    @Published private(set) var items: [WatermarkLibraryItem] = []
-    @Published private(set) var loadError: String?
-
-    private struct Index: Codable {
-        var version = 1
-        var items: [WatermarkLibraryItem]
+    @Published private(set) var directory: URL
+    @Published var transferring = false
+    func activate(_ root: URL) {
+        generation &+= 1
+        directory = root.appendingPathComponent("Watermarks", isDirectory: true)
+        transferring = false
+        reload()
     }
-
-    private let directoryURL: URL
-    private let indexURL: URL
+    @Published private(set) var items: [WatermarkLibraryItem] = []
+    @Published private(set) var folders: [String] = []
+    @Published private(set) var loadError: String?
+    @Published private(set) var generation: Int = 0
     private let imageCache = NSCache<NSString, NSImage>()
     private let thumbnailCache = NSCache<NSString, NSImage>()
-    private var canWriteIndex = true
     private var failedImageIDs = Set<UUID>()
     private var failedThumbnailKeys = Set<String>()
     private var pendingReadError: String?
+    private var refreshing = false
+    private var canWrite = false
+    private let defaults: UserDefaults
+    private let legacySource: URL?
+    private var observations = Set<AnyCancellable>()
 
-    init(directoryURL: URL? = nil) {
-        let resolvedDirectory = directoryURL ?? Self.defaultDirectory
-        self.directoryURL = resolvedDirectory
-        self.indexURL = resolvedDirectory.appendingPathComponent("index.json")
+    init(directoryURL: URL? = nil, defaults: UserDefaults = .standard,
+         legacyDirectory: URL? = nil) {
+        self.defaults = defaults
+        self.directory = (directoryURL ?? WatermarkLocation.directory).standardizedFileURL
+        self.legacySource = legacyDirectory ?? (directoryURL == nil ? WatermarkLocation.legacy : nil)
         imageCache.countLimit = 6
         imageCache.totalCostLimit = 160 * 1024 * 1024
         thumbnailCache.countLimit = 32
         thumbnailCache.totalCostLimit = 24 * 1024 * 1024
-        loadIndex()
+        guard AssetLocation.available(directory) else {
+            fail(WatermarkLibraryError.fileOperation("请重新连接素材库。"))
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try WatermarkFolder.requireFolder(directory, create: true)
+        } catch { fail(error); return }
+        reload()
+    }
+
+    func observeChanges() {
+        guard observations.isEmpty else { return }
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in self?.refreshFromDisk() }.store(in: &observations)
+        Timer.publish(every: 3, tolerance: 0.5, on: .main, in: .common).autoconnect()
+            .sink { [weak self] _ in self?.refreshFromDisk() }.store(in: &observations)
+    }
+
+    private func accept(_ snapshot: WatermarkFolder.Snapshot, force: Bool = false) {
+        if force || !canWrite || items != snapshot.items || folders != snapshot.folders {
+            generation &+= 1
+            pendingReadError = nil
+            failedImageIDs.removeAll()
+            failedThumbnailKeys.removeAll()
+            imageCache.removeAllObjects()
+            thumbnailCache.removeAllObjects()
+            canWrite = true
+            if loadError != nil { loadError = nil }
+            folders = snapshot.folders
+            items = snapshot.items
+        }
+    }
+
+    private func fail(_ error: Error) {
+        canWrite = false
+        let message = "无法同步水印库。\(error.localizedDescription)"
+        if loadError != message { loadError = message }
+    }
+
+    func reload() {
+        guard !transferring else { return }
+        guard AssetLocation.available(directory) else { fail(WatermarkLibraryError.indexUnreadable); return }
+        do {
+            if let legacySource, !defaults.bool(forKey: WatermarkLocation.migratedKey) {
+                try WatermarkFolder.requireFolder(directory, create: true)
+                let hasLegacy = FileManager.default.fileExists(atPath: legacySource.appendingPathComponent("index.json").path)
+                let result = try WatermarkFolder.prepare(directory, from: hasLegacy ? legacySource : nil, legacy: true)
+                defaults.set(true, forKey: WatermarkLocation.migratedKey)
+                accept(result, force: true)
+            } else {
+                accept(try WatermarkFolder.load(directory), force: true)
+            }
+        } catch { fail(error) }
+    }
+
+    /// Finder edits are reconciled off the main actor. Never overwrite an import,
+    /// rename, or directory switch which finished while the scanner was running.
+    func refreshFromDisk() {
+        guard !transferring, AssetLocation.available(directory), !refreshing else { return }
+        if let _ = legacySource, !defaults.bool(forKey: WatermarkLocation.migratedKey) { reload(); return }
+        let root = directory, before = items, revision = generation
+        refreshing = true
+        Task {
+            defer { refreshing = false }
+            let result = await Task.detached(priority: .utility) {
+                Result { try WatermarkFolder.scan(root, previous: before) }
+            }.value
+            guard !transferring, revision == generation, directory == root, AssetLocation.available(root) else { return }
+            do {
+                let current = try result.get()
+                if !canWrite { reload(); return }
+                if current.items != before { try WatermarkFolder.write(current.items, in: root) }
+                accept(current)
+            } catch { fail(error) }
+        }
+    }
+
+    private func checkWritable() throws {
+        guard !transferring, AssetLocation.available(directory), canWrite else { throw WatermarkLibraryError.indexUnreadable }
+        try WatermarkFolder.requireFolder(directory)
+    }
+
+    func imageURL(for item: WatermarkLibraryItem) -> URL {
+        directory.appendingPathComponent(item.fileName)
+    }
+
+    private func verified(_ row: WatermarkLibraryItem) throws -> URL {
+        guard AssetLocation.available(directory) else { throw WatermarkLibraryError.indexUnreadable }
+        _ = try WatermarkFolder.folder(row.folder, in: directory)
+        let file = imageURL(for: row)
+        guard let attrs = WatermarkFolder.attributes(file), attrs.id == row.fileID, attrs.revision == row.revision
+        else { throw WatermarkLibraryError.itemNotFound }
+        return file
+    }
+
+    func item(legacySourceIdentifier: String) -> WatermarkLibraryItem? {
+        items.first { $0.legacySourceIdentifier == legacySourceIdentifier }
     }
 
     func item(id: UUID?) -> WatermarkLibraryItem? {
@@ -63,7 +169,7 @@ final class WatermarkLibraryStore: ObservableObject {
         let key = item.id.uuidString as NSString
         if let cached = imageCache.object(forKey: key) { return cached }
         guard !failedImageIDs.contains(item.id) else { return nil }
-        let url = imageURL(for: item)
+        guard let url = try? verified(item) else { refreshFromDisk(); return nil }
         guard let image = NSImage(contentsOf: url),
               let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             failedImageIDs.insert(item.id)
@@ -87,7 +193,7 @@ final class WatermarkLibraryStore: ObservableObject {
             kCGImageSourceThumbnailMaxPixelSize: Int(limit),
             kCGImageSourceShouldCacheImmediately: true
         ]
-        guard let source = CGImageSourceCreateWithURL(imageURL(for: item) as CFURL,
+        guard let file = try? verified(item), let source = CGImageSourceCreateWithURL(file as CFURL,
                                                      [kCGImageSourceShouldCache: false] as CFDictionary),
               let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             failedThumbnailKeys.insert(key as String)
@@ -102,181 +208,91 @@ final class WatermarkLibraryStore: ObservableObject {
     }
 
     @discardableResult
-    func importImage(from url: URL, name: String, note: String) throws -> WatermarkLibraryItem {
-        try importImage(from: url, name: name, note: note, legacySourceIdentifier: nil)
+    func importImage(from url: URL, name: String, note: String, into folder: String = "",
+                     legacySourceIdentifier: String? = nil) throws -> WatermarkLibraryItem {
+        try checkWritable()
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let parent = try WatermarkFolder.folder(folder, in: directory)
+        let original = url.standardizedFileURL
+        if let existing = items.first(where: { imageURL(for: $0).standardizedFileURL.path == original.path }) {
+            _ = try verified(existing)
+            return existing
+        }
+        let stem = WatermarkFolder.cleanName(name.isEmpty ? original.deletingPathExtension().lastPathComponent : name,
+                                             fallback: "水印")
+        let file = try WatermarkFolder.copy(original, into: parent, stem: stem)
+        let path = folder.isEmpty ? file.lastPathComponent : folder + "/" + file.lastPathComponent
+        guard let attrs = WatermarkFolder.attributes(file) else { throw WatermarkLibraryError.itemNotFound }
+        var next = items
+        if let index = next.firstIndex(where: { $0.fileName == path }) {
+            if let legacySourceIdentifier { next[index].legacySourceIdentifier = legacySourceIdentifier }
+            next[index].fileID = attrs.id
+            next[index].revision = attrs.revision
+        } else {
+            var row = WatermarkLibraryItem(name: file.deletingPathExtension().lastPathComponent, note: note,
+                                           fileName: path, legacySourceIdentifier: legacySourceIdentifier)
+            row.fileID = attrs.id
+            row.revision = attrs.revision
+            next.append(row)
+        }
+        try WatermarkFolder.write(next, in: directory)
+        accept(.init(items: next, folders: folders))
+        guard let row = itemByPath(path) else { throw WatermarkLibraryError.itemNotFound }
+        return row
+    }
+
+    private func itemByPath(_ path: String) -> WatermarkLibraryItem? {
+        items.first { $0.fileName == path }
     }
 
     @discardableResult
     func importLegacyImage(from url: URL, name: String, note: String,
                            legacySourceIdentifier: String) throws -> WatermarkLibraryItem {
         if let existing = item(legacySourceIdentifier: legacySourceIdentifier) { return existing }
-        return try importImage(from: url, name: name, note: note,
-                               legacySourceIdentifier: legacySourceIdentifier)
+        return try importImage(from: url, name: name, note: note, legacySourceIdentifier: legacySourceIdentifier)
     }
 
     func update(id: UUID, name: String, note: String) throws {
-        guard canWriteIndex else { throw WatermarkLibraryError.indexUnreadable }
-        guard let index = items.firstIndex(where: { $0.id == id }) else {
-            throw WatermarkLibraryError.itemNotFound
+        try checkWritable()
+        guard let index = items.firstIndex(where: { $0.id == id }) else { throw WatermarkLibraryError.itemNotFound }
+        var rows = items
+        let item = rows[index]
+        let source = try verified(item)
+        let newName = WatermarkFolder.cleanName(name, fallback: item.name)
+        let target = source.deletingLastPathComponent().appendingPathComponent(newName + "." + source.pathExtension)
+        let change = newName != item.name
+        if change {
+            guard !FileManager.default.fileExists(atPath: target.path) else {
+                throw WatermarkLibraryError.fileOperation("该文件夹已有同名水印，请换个名字。")
+            }
+            try FileManager.default.moveItem(at: source, to: target)
         }
-        var updated = items
-        updated[index].name = normalizedName(name, fallback: updated[index].name)
-        updated[index].note = note
-        try persist(updated)
-        items = updated
-        loadError = nil
-        thumbnailCache.removeObject(forKey: "\(id.uuidString)-240" as NSString)
+        do {
+            if change {
+                rows[index].name = newName
+                rows[index].fileName = item.folder.isEmpty ? target.lastPathComponent : item.folder + "/" + target.lastPathComponent
+                rows[index].revision = WatermarkFolder.attributes(target)?.revision
+            }
+            rows[index].note = note
+            try WatermarkFolder.write(rows, in: directory)
+            accept(.init(items: rows, folders: folders))
+        } catch {
+            if change { try? FileManager.default.moveItem(at: target, to: source) }
+            throw error
+        }
     }
 
     func remove(id: UUID) throws {
-        guard canWriteIndex else { throw WatermarkLibraryError.indexUnreadable }
-        guard let existing = items.first(where: { $0.id == id }) else {
-            throw WatermarkLibraryError.itemNotFound
-        }
-        let candidate = items.filter { $0.id != id }
-        let sourceURL = imageURL(for: existing)
-        var quarantinedURL: URL?
-        if FileManager.default.fileExists(atPath: sourceURL.path) {
-            let quarantine = directoryURL.appendingPathComponent(".delete-\(UUID().uuidString).png")
-            do {
-                try FileManager.default.moveItem(at: sourceURL, to: quarantine)
-                quarantinedURL = quarantine
-            } catch {
-                throw WatermarkLibraryError.fileOperation(error.localizedDescription)
-            }
-        }
-        do {
-            try persist(candidate)
-        } catch {
-            if let quarantinedURL {
-                do {
-                    try FileManager.default.moveItem(at: quarantinedURL, to: sourceURL)
-                } catch {
-                    throw WatermarkLibraryError.fileOperation(
-                        "更新索引失败，且无法恢复原水印文件：\(error.localizedDescription)"
-                    )
-                }
-            }
-            throw error
-        }
-        items = candidate
-        loadError = nil
-        let key = id.uuidString as NSString
-        imageCache.removeObject(forKey: key)
-        thumbnailCache.removeObject(forKey: "\(id.uuidString)-240" as NSString)
-        if let quarantinedURL {
-            do {
-                try FileManager.default.removeItem(at: quarantinedURL)
-            } catch {
-                let message = "水印已从库中删除，但清理旧文件失败：\(error.localizedDescription)"
-                loadError = message
-            }
-        }
-    }
-
-    func item(legacySourceIdentifier: String) -> WatermarkLibraryItem? {
-        items.first { $0.legacySourceIdentifier == legacySourceIdentifier }
-    }
-
-    func reload() {
-        pendingReadError = nil
-        failedImageIDs.removeAll()
-        failedThumbnailKeys.removeAll()
-        imageCache.removeAllObjects()
-        thumbnailCache.removeAllObjects()
-        loadIndex()
-    }
-
-    private func importImage(from url: URL, name: String, note: String,
-                             legacySourceIdentifier: String?) throws -> WatermarkLibraryItem {
-        guard canWriteIndex else { throw WatermarkLibraryError.indexUnreadable }
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-        guard let source = NSImage(contentsOf: url),
-              let pixels = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            throw WatermarkLibraryError.invalidImage(url.lastPathComponent)
-        }
-        let bitmap = NSBitmapImageRep(cgImage: pixels)
-        guard let png = bitmap.representation(using: .png, properties: [:]) else {
-            throw WatermarkLibraryError.cannotEncodeImage
-        }
-        let id = UUID()
-        let fileName = "\(id.uuidString).png"
-        let destination = directoryURL.appendingPathComponent(fileName)
-        let item = WatermarkLibraryItem(id: id,
-                                        name: normalizedName(name, fallback: url.deletingPathExtension().lastPathComponent),
-                                        note: note,
-                                        fileName: fileName,
-                                        legacySourceIdentifier: legacySourceIdentifier)
-        do {
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            try png.write(to: destination, options: .atomic)
-            do {
-                try persist(items + [item])
-            } catch {
-                do {
-                    try FileManager.default.removeItem(at: destination)
-                } catch {
-                    throw WatermarkLibraryError.fileOperation(
-                        "索引保存失败，且无法回滚新水印文件：\(error.localizedDescription)"
-                    )
-                }
-                throw error
-            }
-        } catch let error as WatermarkLibraryError {
-            throw error
-        } catch {
-            throw WatermarkLibraryError.fileOperation(error.localizedDescription)
-        }
-        items.append(item)
-        loadError = nil
-        let byteCost = Int64(pixels.width) * Int64(pixels.height) * 4
-        imageCache.setObject(NSImage(cgImage: pixels,
-                                     size: NSSize(width: pixels.width, height: pixels.height)),
-                             forKey: id.uuidString as NSString,
-                             cost: Int(min(byteCost, Int64(Int.max))))
-        return item
-    }
-
-    private func loadIndex() {
-        guard FileManager.default.fileExists(atPath: indexURL.path) else {
-            items = []
-            canWriteIndex = true
-            loadError = nil
-            return
-        }
-        do {
-            let data = try Data(contentsOf: indexURL)
-            let decoded = try JSONDecoder().decode(Index.self, from: data)
-            guard decoded.version == 1 else { throw WatermarkLibraryError.unsupportedIndexVersion }
-            guard decoded.items.allSatisfy({ safeFileName($0.fileName) }),
-                  Set(decoded.items.map(\.id)).count == decoded.items.count else {
-                throw WatermarkLibraryError.invalidIndex
-            }
-            items = decoded.items
-            canWriteIndex = true
-            loadError = nil
-        } catch {
-            canWriteIndex = false
-            loadError = "无法读取水印库索引；为避免覆盖素材，当前水印库暂时只读。\n\(error.localizedDescription)"
-        }
-    }
-
-    private func persist(_ candidate: [WatermarkLibraryItem]) throws {
-        guard canWriteIndex else { throw WatermarkLibraryError.indexUnreadable }
-        let index = Index(items: candidate)
-        let data: Data
-        do {
-            data = try JSONEncoder().encode(index)
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            try data.write(to: indexURL, options: .atomic)
-        } catch {
-            throw WatermarkLibraryError.fileOperation(error.localizedDescription)
-        }
-    }
-
-    private func imageURL(for item: WatermarkLibraryItem) -> URL {
-        directoryURL.appendingPathComponent(item.fileName)
+        try checkWritable()
+        guard let item = item(id: id) else { throw WatermarkLibraryError.itemNotFound }
+        let file = try verified(item)
+        // No permanent-delete fallback, including on external disks without Trash.
+        try FileManager.default.trashItem(at: file, resultingItemURL: nil)
+        let rows = items.filter { $0.id != id }
+        accept(.init(items: rows, folders: folders))
+        do { try WatermarkFolder.write(rows, in: directory) }
+        catch { fail(error) }
     }
 
     private func reportReadError(_ message: String) {
@@ -290,33 +306,20 @@ final class WatermarkLibraryStore: ObservableObject {
         }
     }
 
-    private func safeFileName(_ value: String) -> Bool {
-        !value.isEmpty && value == URL(fileURLWithPath: value).lastPathComponent && value.lowercased().hasSuffix(".png")
-    }
-
-    private func normalizedName(_ value: String, fallback: String) -> String {
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? fallback : cleaned
-    }
-
-    private static var defaultDirectory: URL {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return support.appendingPathComponent("aoipic/WatermarkLibrary", isDirectory: true)
-    }
 }
 
-enum WatermarkLibraryError: LocalizedError {
+nonisolated enum WatermarkLibraryError: LocalizedError {
+    case busy
     case indexUnreadable
     case invalidIndex
     case unsupportedIndexVersion
     case itemNotFound
     case invalidImage(String)
-    case cannotEncodeImage
     case fileOperation(String)
 
     var errorDescription: String? {
         switch self {
+        case .busy: return "水印库正在处理其他任务，请稍后再试。"
         case .indexUnreadable:
             return "水印库索引无法读取，为保护已有素材，暂时不能修改水印库。"
         case .invalidIndex:
@@ -327,8 +330,6 @@ enum WatermarkLibraryError: LocalizedError {
             return "找不到要操作的水印素材。"
         case .invalidImage(let name):
             return "无法读取图片“\(name)”，请选择有效的水印图片。"
-        case .cannotEncodeImage:
-            return "无法以 PNG 格式保存水印图片。"
         case .fileOperation(let reason):
             return "水印库保存失败：\(reason)"
         }

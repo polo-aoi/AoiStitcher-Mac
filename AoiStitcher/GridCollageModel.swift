@@ -12,6 +12,7 @@ nonisolated struct CollageColor: Equatable {
     var cgColor: CGColor { CGColor(red: red, green: green, blue: blue, alpha: alpha) }
     static let white = CollageColor(red: 1, green: 1, blue: 1)
     static let black = CollageColor(red: 0, green: 0, blue: 0)
+    static let clear = CollageColor(red: 0, green: 0, blue: 0, alpha: 0)
 }
 
 /// Layout and crop state use logical coordinates, independently of any Mac view.
@@ -67,6 +68,7 @@ nonisolated struct CollageSlot: Identifiable {
     var photoID = UUID()
     /// Always the original source; editing never overwrites this file.
     var imageURL: URL?
+    var sourceRevision: SourceFileRevision?
     /// Full-resolution rendered edit, preferred by the exporter when present.
     var editedImageURL: URL?
     var editRecipe: CollageEditRecipe?
@@ -116,6 +118,23 @@ nonisolated struct CollageStyle {
     var backgroundColor = CollageColor.white
     var backgroundImage: CGImage?
     var backgroundImageURL: URL?
+    var backgroundRevision: SourceFileRevision?
+
+    enum PaperKind { case none, solid, library }
+    var paperKind: PaperKind {
+        if backgroundImage != nil || backgroundImageURL != nil { return .library }
+        return backgroundColor.alpha == 0 ? .none : .solid
+    }
+
+    /// Replace the complete paper in a single update. A cleared paper must
+    /// never reload a previous file during full-resolution export.
+    mutating func setPaper(color: CollageColor, image: CGImage? = nil,
+                           url: URL? = nil, revision: SourceFileRevision? = nil) {
+        backgroundColor = color
+        backgroundImage = image
+        backgroundImageURL = url
+        backgroundRevision = revision
+    }
 }
 
 nonisolated struct CollageState {

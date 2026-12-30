@@ -11,3 +11,18 @@ build/
 
 # macOS
 .DS_Store
+
+# Local copies of personal paper libraries. Reviewed samples live in PublicAssets.
+/BundledPapers/
+
+# Local development notes, private workspaces and exports
+/项目交接*.md
+/交接文档/
+/开发记录/
+/PRODUCT.md
+/测试说明.md
+/.codex/
+/.agents/
+/备份/
+/本机体验/
+/导出/

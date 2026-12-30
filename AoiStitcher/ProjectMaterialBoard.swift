@@ -32,7 +32,6 @@ struct ProjectMaterialBoard: NSViewRepresentable {
     var thumbnails: [UUID: NSImage]
     var assetURLs: [UUID: URL] = [:]
     var isActive = true
-    var badges: [UUID: String]
     var onMove: ([UUID: CGPoint]) -> Void
     var onImport: ([URL], CGPoint) -> Void
     var onActivate: (UUID) -> Void
@@ -53,6 +52,7 @@ struct ProjectMaterialBoard: NSViewRepresentable {
     var onGroupClearSelection: () -> Void = {}
     var isGroupSelected = false
     var groupDragID: UUID? = nil
+    var groupLibrary: ProjectLibraryStore? = nil
     var onGroupDragBegan: () -> Void = {}
     var onGroupDragEnded: () -> Void = {}
     var onGroupDragHover: (UUID, Bool) -> Bool = { _, _ in false }
@@ -71,7 +71,7 @@ struct ProjectMaterialBoard: NSViewRepresentable {
         scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
         scroll.drawsBackground = true
-        scroll.backgroundColor = .controlBackgroundColor
+        scroll.backgroundColor = AppPalette.nsSurface
         scroll.wantsLayer = true
         scroll.layer?.masksToBounds = true
         scroll.contentView.wantsLayer = true
@@ -88,6 +88,7 @@ struct ProjectMaterialBoard: NSViewRepresentable {
         guard let board = scroll.documentView as? ProjectMaterialDocumentView else { return }
         if let groupContainer {
             groupContainer.groupID = groupDragID
+            groupContainer.handleView.groupLibrary = groupLibrary
             groupContainer.memberCount = assets.count
             groupContainer.assetIDs = Set(assets.map(\.id))
             groupContainer.operations = operations
@@ -129,7 +130,7 @@ struct ProjectMaterialBoard: NSViewRepresentable {
         board.onZoomChange = { zoomBinding.wrappedValue = Double($0) }
         board.configure(assets: assets, selection: selection, thumbnailSize: thumbnailSize,
                         viewZoom: viewZoom, fitRequest: fitRequest, thumbnails: thumbnails, assetURLs: assetURLs,
-                        badges: badges, operations: operations, isActive: isActive)
+                        operations: operations, isActive: isActive)
         board.requestFocus(focusRequest)
     }
 
@@ -196,7 +197,6 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
     private var thumbnailLastUse: [UUID: UInt64] = [:]
     private var thumbnailClock: UInt64 = 0
     private var assetURLs: [UUID: URL] = [:]
-    private var badges: [UUID: String] = [:]
     private var operations: [ProjectOperation] = []
     private var isActive = true
     private var contextMenuSelection: Set<UUID> = []
@@ -258,6 +258,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
     private var marqueeRect: CGRect?
     private var marqueeBaseSelection: Set<UUID> = []
     private var dragContext: MaterialDrag?
+    private var dragKeyObserver: CFRunLoopObserver?
     private var extraDragExtent = CGSize.zero
     private var acceptsFileDrop = false
     private var lastVisibleIDs: Set<UUID>?
@@ -269,6 +270,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
         var positions: [UUID: CGPoint]
         var startPoint: CGPoint
         var sourceOrder: [UUID]
+        var confirmGroup = false
     }
 
     override var isFlipped: Bool { true }
@@ -282,12 +284,12 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
         wantsLayer = true
         layer?.actions = ["contents": NSNull()]
         marqueeLayer.actions = ["path": NSNull(), "hidden": NSNull()]
-        marqueeLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor
-        marqueeLayer.strokeColor = NSColor.controlAccentColor.withAlphaComponent(0.8).cgColor
+        marqueeLayer.fillColor = AppPalette.nsAccent.withAlphaComponent(0.12).cgColor
+        marqueeLayer.strokeColor = AppPalette.nsAccent.withAlphaComponent(0.8).cgColor
         marqueeLayer.lineWidth = 1
         layer?.addSublayer(marqueeLayer)
         insertionLayer.actions = ["path": NSNull(), "hidden": NSNull()]
-        insertionLayer.fillColor = NSColor.controlAccentColor.cgColor
+        insertionLayer.fillColor = AppPalette.nsAccent.cgColor
         layer?.addSublayer(insertionLayer)
         registerForDraggedTypes([ProjectMaterialBoard.assetPasteboardType, .fileURL])
         setAccessibilityElement(true)
@@ -299,6 +301,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
 
     deinit {
         if let previewKeyMonitor { NSEvent.removeMonitor(previewKeyMonitor) }
+        if let dragKeyObserver { CFRunLoopObserverInvalidate(dragKeyObserver) }
     }
 
     func requestFocus(_ request: Int) {
@@ -327,7 +330,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
 
     func configure(assets: [ProjectAsset], selection: Set<UUID>, thumbnailSize: CGFloat,
                    viewZoom: Double, fitRequest: Int, thumbnails: [UUID: NSImage], assetURLs: [UUID: URL],
-                   badges: [UUID: String], operations: [ProjectOperation], isActive: Bool) {
+                   operations: [ProjectOperation], isActive: Bool) {
         let activeChanged = self.isActive != isActive
         self.isActive = isActive
         if activeChanged {
@@ -335,6 +338,9 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
                 registerForDraggedTypes([ProjectMaterialBoard.assetPasteboardType, .fileURL])
             } else {
                 unregisterDraggedTypes()
+                // The invisible library stays mounted underneath the editor. AppKit retains
+                // its tooltip regions independently of SwiftUI's hit testing.
+                clearTooltips()
             }
         }
         if !isActive {
@@ -350,7 +356,6 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
         }
         let size = ProjectMaterialLayout(thumbnailSize: thumbnailSize).thumbnailSize
         let sizeChanged = self.thumbnailSize != size
-        let badgeChanged = self.badges != badges
         let namesChanged = self.assets.count != assets.count || zip(self.assets, assets).contains { previous, updated in
             previous.name != updated.name
         }
@@ -361,7 +366,6 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
         self.assets = assets
         self.thumbnailSize = size
         self.assetURLs = assetURLs
-        self.badges = badges
         self.operations = operations
         if let pendingSelection {
             if selection == pendingSelection {
@@ -400,7 +404,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
         } else {
             invalidateCards(changedThumbnails)
         }
-        if badgeChanged || namesChanged { tooltipRevision = -1 }
+        if namesChanged { tooltipRevision = -1 }
         scheduleVisibleAssetsReport()
     }
 
@@ -680,6 +684,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
             // Never convert unbounded geometry into a spatial bucket. An empty
             // demand releases queued work without clearing already-drawn pixels.
             guard self.isActive, self.isFiniteVisibleRect(visible) else {
+                self.clearTooltips()
                 self.publishThumbnailDemand(ProjectThumbnailDemand(visibleIDs: [], prefetchIDs: [],
                                                                    maximumPixelSize: pixels))
                 return
@@ -714,11 +719,16 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
         onThumbnailDemand?(demand)
     }
 
+    private func clearTooltips() {
+        if !tooltipOwners.isEmpty { removeAllToolTips() }
+        tooltipOwners.removeAll()
+        tooltipAssetIDs.removeAll()
+        tooltipRevision = -1
+    }
+
     private func updateTooltips(for visibleAssets: [ProjectAsset]) {
         removeAllToolTips()
-        tooltipOwners = visibleAssets.map { asset in
-            [asset.name, badges[asset.id] ?? "尚未导出"].joined(separator: "\n") as NSString
-        }
+        tooltipOwners = visibleAssets.map { $0.name as NSString }
         for (asset, tooltip) in zip(visibleAssets, tooltipOwners) {
             addToolTip(cardRect(asset), owner: tooltip, userData: nil)
         }
@@ -755,7 +765,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.controlBackgroundColor.setFill()
+        AppPalette.nsSurface.setFill()
         dirtyRect.intersection(bounds).fill()
         let draggedIDs = Set(dragContext?.ids ?? [])
         let drawingIDs = assetIDs(intersecting: dirtyRect)
@@ -765,7 +775,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
             drawCard(asset, at: asset.position, alpha: draggedIDs.contains(asset.id) ? 0.35 : 1)
         }
         if acceptsFileDrop {
-            NSColor.controlAccentColor.setStroke()
+            AppPalette.nsAccent.setStroke()
             let outline = NSBezierPath(roundedRect: visibleRect.insetBy(dx: 8, dy: 8), xRadius: 12, yRadius: 12)
             outline.lineWidth = 2
             outline.setLineDash([6, 4], count: 2, phase: 0)
@@ -789,9 +799,9 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
             // Keep the whole stroke inside the card's existing 3-point padding.
             let card = NSBezierPath(roundedRect: outline.insetBy(dx: strokeInset, dy: strokeInset),
                                     xRadius: radius, yRadius: radius)
-            NSColor.controlAccentColor.withAlphaComponent(0.06).setFill()
+            AppPalette.nsAccent.withAlphaComponent(0.06).setFill()
             card.fill()
-            NSColor.controlAccentColor.setStroke()
+            AppPalette.nsAccent.setStroke()
             card.lineWidth = lineWidth
             card.stroke()
         }
@@ -856,7 +866,7 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
             }
             menu.addItem(.separator())
             if !isGroupRow {
-                let gather = actionItem("新建照片组", action: #selector(gatherFromMenu(_:)), key: "\r")
+                let gather = actionItem("拼一组", action: #selector(gatherFromMenu(_:)), key: "\r")
                 gather.isEnabled = !contextMenuSelection.isEmpty
                 menu.addItem(gather)
                 menu.addItem(.separator())
@@ -1008,9 +1018,8 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
         let draggingItem = NSDraggingItem(pasteboardWriter: item)
         let image = dragImage(for: dragged)
         let point = convert(event.locationInWindow, from: nil)
-        let grabbedRect = cardRect(grabbed)
-        let grabOffset = CGPoint(x: mouseDownPoint.x - grabbedRect.minX, y: mouseDownPoint.y - grabbedRect.minY)
-        draggingItem.setDraggingFrame(CGRect(x: point.x - grabOffset.x, y: point.y - grabOffset.y,
+        // Keep the cursor and the destination marker clear of the preview.
+        draggingItem.setDraggingFrame(CGRect(x: point.x - image.size.width - 7, y: point.y + 9,
                                              width: image.size.width, height: image.size.height), contents: image)
         dragContext = MaterialDrag(ids: dragged.map(\.id),
                                    positions: Dictionary(uniqueKeysWithValues: dragged.map { ($0.id, $0.position) }),
@@ -1031,42 +1040,66 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
     }
 
     private func dragImage(for dragged: [ProjectAsset]) -> NSImage {
-        let side = thumbnailSize * displayScale
-        let inset = ProjectMaterialLayout.cardInset * displayScale
-        let stackStep = min(5, side / 12)
-        let layerCount = min(3, dragged.count)
-        let stackExtent = CGFloat(max(0, layerCount - 1)) * stackStep
-        let size = NSSize(width: cardSize.width * displayScale + stackExtent,
-                          height: cardSize.height * displayScale + stackExtent)
-        return NSImage(size: size, flipped: true) { [thumbnails] _ in
-            for index in (0..<layerCount).reversed() {
-                let offset = CGFloat(index) * stackStep
-                let imageRect = CGRect(x: inset + offset, y: inset + offset, width: side, height: side)
-                guard let image = thumbnails[dragged[index].id], image.size.width > 0, image.size.height > 0 else { continue }
-                let scale = min(imageRect.width / image.size.width, imageRect.height / image.size.height)
-                let destination = CGRect(x: imageRect.midX - image.size.width * scale / 2,
-                                         y: imageRect.midY - image.size.height * scale / 2,
-                                         width: image.size.width * scale, height: image.size.height * scale)
-                if index > 0 {
-                    NSColor.windowBackgroundColor.withAlphaComponent(0.9).setFill()
-                    NSBezierPath(roundedRect: destination.insetBy(dx: -1, dy: -1), xRadius: 2, yRadius: 2).fill()
-                }
-                image.draw(in: destination, from: .zero, operation: .sourceOver,
-                           fraction: index == 0 ? 1 : 0.8, respectFlipped: true,
-                           hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        let photo = dragged.first.flatMap { thumbnails[$0.id] }
+        let edge = min(82, max(56, thumbnailSize * displayScale * 0.64))
+        let aspectSize = photo?.size ?? CGSize(width: 4, height: 3)
+        let scale = edge / max(1, aspectSize.width, aspectSize.height)
+        let photoSize = CGSize(width: aspectSize.width * scale, height: aspectSize.height * scale)
+        let card = CGRect(x: 7, y: 7, width: max(30, photoSize.width + 6), height: max(26, photoSize.height + 6))
+        let count: NSString = "\(dragged.count) 张" as NSString
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: AppPalette.nsText
+        ]
+        let countSize = count.size(withAttributes: attributes)
+        let multiple = dragged.count > 1
+        let badge = CGRect(x: card.maxX - 6, y: card.minY - 2, width: ceil(countSize.width) + 12, height: 18)
+        let size = CGSize(width: ceil((multiple ? badge.maxX : card.maxX) + 7), height: ceil(card.maxY + 8))
+        return NSImage(size: size, flipped: true) { _ in
+            if multiple {
+                let backing = NSBezierPath(roundedRect: card.offsetBy(dx: -4, dy: -4), xRadius: 6, yRadius: 6)
+                AppPalette.nsBackground.setFill()
+                backing.fill()
+                AppPalette.nsBorder.setStroke()
+                backing.lineWidth = 1
+                backing.stroke()
             }
-            if dragged.count > 1 {
-                let text = "\(dragged.count)" as NSString
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.white
-                ]
-                let textSize = text.size(withAttributes: attributes)
-                let badge = CGRect(x: max(0, inset + side - textSize.width - 12), y: inset,
-                                   width: textSize.width + 12, height: 19)
-                NSColor.controlAccentColor.setFill()
-                NSBezierPath(roundedRect: badge, xRadius: 9.5, yRadius: 9.5).fill()
-                text.draw(at: CGPoint(x: badge.midX - textSize.width / 2, y: badge.midY - textSize.height / 2),
-                          withAttributes: attributes)
+            let frame = NSBezierPath(roundedRect: card, xRadius: 6, yRadius: 6)
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowBlurRadius = 4
+            shadow.shadowOffset = CGSize(width: 0, height: -2)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.2)
+            shadow.set()
+            AppPalette.nsSurface.setFill()
+            frame.fill()
+            NSGraphicsContext.restoreGraphicsState()
+            AppPalette.nsBorder.setStroke()
+            frame.lineWidth = 1
+            frame.stroke()
+
+            if let photo, photoSize.width > 0, photoSize.height > 0 {
+                let imageRect = CGRect(x: card.midX - photoSize.width / 2, y: card.midY - photoSize.height / 2,
+                                       width: photoSize.width, height: photoSize.height)
+                NSGraphicsContext.saveGraphicsState()
+                let radius = min(4, imageRect.width / 2, imageRect.height / 2)
+                NSBezierPath(roundedRect: imageRect, xRadius: radius, yRadius: radius).addClip()
+                photo.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+                           hints: [.interpolation: NSImageInterpolation.high.rawValue])
+                NSGraphicsContext.restoreGraphicsState()
+            } else {
+                AppPalette.nsBackground.setFill()
+                NSBezierPath(roundedRect: card.insetBy(dx: 3, dy: 3), xRadius: 4, yRadius: 4).fill()
+            }
+            if multiple {
+                let pill = NSBezierPath(roundedRect: badge, xRadius: 9, yRadius: 9)
+                AppPalette.nsSurface.setFill()
+                pill.fill()
+                AppPalette.nsBorder.setStroke()
+                pill.lineWidth = 1
+                pill.stroke()
+                count.draw(at: CGPoint(x: badge.midX - countSize.width / 2, y: badge.midY - countSize.height / 2),
+                           withAttributes: attributes)
             }
             return true
         }
@@ -1078,11 +1111,62 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
 
     func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
 
+    private var canGatherSelection: Bool {
+        isActive && onGather != nil && !selectedIDs.isEmpty && (!isGroupRow || selectedIDs.count < assets.count)
+    }
+
+    // AppKit consumes key events during a native drag before keyDown or local
+    // event monitors see them. Observe only this window's current event for
+    // the lifetime of this session. No global keyboard monitor is needed.
+    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        guard dragContext != nil, canGatherSelection else { return }
+        var lastTime = ProcessInfo.processInfo.systemUptime
+        var sawKeyDown = false
+        let phases = CFRunLoopActivity.entry.rawValue | CFRunLoopActivity.beforeWaiting.rawValue
+        dragKeyObserver = CFRunLoopObserverCreateWithHandler(nil, phases, true, 0) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, let event = NSApp.currentEvent, event.window === self.window,
+                      event.type == .keyDown || event.type == .keyUp, event.timestamp > lastTime,
+                      event.keyCode == 36 || event.keyCode == 76 else { return }
+                lastTime = event.timestamp
+                // A quick tap can be dequeued in one turn. Only use its release
+                // if we did not already see a press (including modified/repeat).
+                let isRelease = event.type == .keyUp
+                let skipRelease = isRelease && sawKeyDown
+                sawKeyDown = !isRelease
+                if !skipRelease { self.confirmPhotoDrag(with: event) }
+            }
+        }
+        if let dragKeyObserver { CFRunLoopAddObserver(CFRunLoopGetMain(), dragKeyObserver, .commonModes) }
+    }
+
+    private func confirmPhotoDrag(with event: NSEvent) {
+        guard dragKeyObserver != nil, let window, event.window === window, window.firstResponder === self,
+              window.attachedSheet == nil, event.type != .keyDown || !event.isARepeat,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              canGatherSelection, let dragContext, !dragContext.confirmGroup, Set(dragContext.ids) == selectedIDs,
+              let cancel = NSEvent.keyEvent(with: .keyDown, location: event.locationInWindow, modifierFlags: [],
+                                            timestamp: event.timestamp, windowNumber: window.windowNumber,
+                                            context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+                                            isARepeat: false, keyCode: 53) else { return }
+        // Cancel the pointer drop in this app before grouping. Releasing over
+        // another row must never also append or reorder the same photos.
+        self.dragContext?.confirmGroup = true
+        NSApp.postEvent(cancel, atStart: true)
+    }
+
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let confirmed = operation.isEmpty && dragContext?.confirmGroup == true
+        let ids = Set(dragContext?.ids ?? [])
         finishPhotoDragging()
+        if confirmed, canGatherSelection, selectedIDs == ids, window?.firstResponder === self, window?.attachedSheet == nil {
+            onGather?(ids, .zero)
+        }
     }
 
     func finishPhotoDragging() {
+        if let dragKeyObserver { CFRunLoopObserverInvalidate(dragKeyObserver) }
+        dragKeyObserver = nil
         let draggedIDs = Set(dragContext?.ids ?? [])
         dragContext = nil
         ProjectMaterialDragState.shared.assetIDs = []
@@ -1258,8 +1342,9 @@ class ProjectMaterialDocumentView: NSView, NSDraggingSource, QLPreviewPanelDataS
             updateSelection([])
         } else if event.keyCode == 49, modifiers.isEmpty {
             togglePreview()
-        } else if [36, 76].contains(event.keyCode), modifiers.isEmpty, !selectedIDs.isEmpty, !isGroupRow {
-            onGather?(selectedIDs, .zero)
+        } else if [36, 76].contains(event.keyCode), modifiers.isEmpty, canGatherSelection {
+            if dragContext != nil { confirmPhotoDrag(with: event) }
+            else { onGather?(selectedIDs, .zero) }
         } else if [123, 124, 125, 126].contains(event.keyCode), modifiers.isSubset(of: [.shift]) {
             navigateSelectionWithArrow(event.keyCode)
         } else {

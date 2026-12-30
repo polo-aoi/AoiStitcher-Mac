@@ -19,9 +19,15 @@ nonisolated struct CanvasColor: Equatable {
     var nsColor: NSColor { NSColor(deviceRed: red, green: green, blue: blue, alpha: alpha) }
     var cgColor: CGColor { nsColor.cgColor }
     static let white = CanvasColor(.white)
+    static let clear = CanvasColor(.clear)
 }
 
 nonisolated enum CanvasLayerKind: String { case photo, paper }
+nonisolated enum CanvasPaperPlacement: String, CaseIterable, Identifiable, Sendable {
+    case contain, cover
+    var id: String { rawValue }
+    var title: String { self == .contain ? "完整适配" : "铺满画布" }
+}
 nonisolated enum CanvasArrangementDirection: Equatable { case horizontal, vertical }
 nonisolated struct CanvasArrangement: Equatable {
     var direction: CanvasArrangementDirection
@@ -95,7 +101,9 @@ struct CanvasLayer: Identifiable {
     var opacity: CGFloat = 1
     var locked = false
     var color: CanvasColor = .white
+    var paperSourceURL: URL? = nil
     var paperLibraryID: UUID? = nil
+    var paperPlacement: CanvasPaperPlacement? = nil
     var preservesAspect: Bool { kind == .photo || image != nil }
 }
 
@@ -125,6 +133,9 @@ struct CanvasDocument {
 
     var aspectRatio: CGFloat { size.width / max(1, size.height) }
     var aspectPreset: CanvasAspectRatio { CanvasAspectRatio.matching(size) }
+    var hasChosenBase: Bool { backgroundIsExplicit || background != .white }
+    var showsCanvas: Bool { !layers.isEmpty || hasChosenBase }
+    var hasContent: Bool { !layers.isEmpty || (hasChosenBase && background.alpha > 0) }
 }
 
 nonisolated enum CanvasGeometry {
@@ -148,10 +159,22 @@ nonisolated struct CanvasLoadedImage {
     var url: URL
     var image: CGImage
     var preview: CGImage
+    var source: PhotoSource? = nil
+    var size: CGSize { source?.size ?? CGSize(width: image.width, height: image.height) }
 }
 
 nonisolated enum CanvasImageLoader {
+    static func loadPhoto(_ url: URL, maximum: Int = 1024) -> CanvasLoadedImage? {
+        guard let source = PhotoSource(url), let preview = try? source.pixels(maximum: maximum) else { return nil }
+        return CanvasLoadedImage(url: url, image: preview, preview: preview, source: source)
+    }
+
     static func load(_ url: URL) -> CanvasLoadedImage? {
+        guard let full = loadFullImage(url) else { return nil }
+        return CanvasLoadedImage(url: url, image: full, preview: thumbnail(full))
+    }
+
+    static func loadFullImage(_ url: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
@@ -165,8 +188,7 @@ nonisolated enum CanvasImageLoader {
             kCGImageSourceThumbnailMaxPixelSize: longest,
             kCGImageSourceShouldCacheImmediately: true
         ]
-        guard let full = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return CanvasLoadedImage(url: url, image: full, preview: thumbnail(full))
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     static func thumbnail(_ image: CGImage, maximum: CGFloat = 1600) -> CGImage {
@@ -236,40 +258,50 @@ nonisolated enum CanvasImageLoader {
     private var undoStack: [CanvasDocument] = []
     private var redoStack: [CanvasDocument] = []
     private var continuousChange = false
+    private var lastColorEdit: (revision: UInt64, time: TimeInterval)?
     var selectedLayer: CanvasLayer? { document.layers.first { $0.id == selectedID } }
     var photoCount: Int { document.layers.filter { $0.kind == .photo }.count }
     var paperCount: Int { document.layers.filter { $0.kind == .paper }.count }
 
-    /// The default white canvas is treated as unset so a lone photo can ask
-    /// for confirmation before export. A paper or explicit color counts as a
-    /// background material.
+    /// An intentional transparent base needs no missing-background prompt.
     var hasBackground: Bool {
-        paperCount > 0 || document.backgroundIsExplicit || document.background != .white
+        paperCount > 0 || (document.hasChosenBase && document.background.alpha > 0)
     }
-    var shouldWarnMissingBackground: Bool { photoCount > 0 && !hasBackground }
+    var shouldWarnMissingBackground: Bool { photoCount > 0 && !hasBackground && !document.hasChosenBase }
     var missingBackgroundMessage: String? {
         shouldWarnMissingBackground ? "当前没有背景，是否继续导出？" : nil
     }
 
-    func setBackground(_ color: CanvasColor) {
-        mutate { doc in
+    /// Plain choices replace the complete paper stack in a single undo step.
+    /// Coalesce only adjacent color-well changes, never other canvas edits.
+    func setBackground(_ color: CanvasColor, fromColorPicker: Bool = false) {
+        guard !isLoading, !isExporting else { return }
+        guard !document.layers.contains(where: { $0.kind == .paper && $0.locked }) else {
+            message = "有纸张图层已锁定，请先在「调节」的「画布图层」中解锁，再更换背景。"
+            return
+        }
+        guard paperCount > 0 || !document.backgroundIsExplicit || document.background != color else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let coalesce = fromColorPicker && lastColorEdit?.revision == documentRevision
+            && now - (lastColorEdit?.time ?? 0) < 0.6
+        mutate(coalescing: coalesce) { doc in
+            doc.layers.removeAll { $0.kind == .paper }
             doc.background = color
             doc.backgroundIsExplicit = true
         }
+        lastColorEdit = fromColorPicker ? (documentRevision, now) : nil
+        validateSelection()
     }
 
     func clearBackground() {
-        mutate { doc in
-            doc.background = .white
-            doc.backgroundIsExplicit = false
-        }
+        setBackground(.clear)
     }
 
-    func mutate(preservingArrangement: Bool = false, _ action: (inout CanvasDocument) -> Void) {
-        if !continuousChange { rememberChange() }
+    func mutate(preservingArrangement: Bool = false, coalescing: Bool = false,
+                _ action: (inout CanvasDocument) -> Void) {
+        if !continuousChange && !coalescing { rememberChange() }
         var updated = document
         action(&updated)
-        if updated.background != document.background { updated.backgroundIsExplicit = true }
         updated.layers = CanvasLayerOrdering.normalized(updated.layers)
         if !preservingArrangement, updated.arrangement != nil {
             let previousPhotos = document.layers.filter { $0.kind == .photo }
@@ -340,10 +372,19 @@ nonisolated enum CanvasImageLoader {
         editLayer(id, action)
     }
 
-    func editLayer(_ id: UUID, _ action: (inout CanvasLayer) -> Void) {
+    func editLayer(_ id: UUID, preservingPaperPlacement: Bool = false,
+                   _ action: (inout CanvasLayer) -> Void) {
         guard let index = document.layers.firstIndex(where: { $0.id == id }),
               !document.layers[index].locked else { return }
-        mutate { action(&$0.layers[index]) }
+        mutate { doc in
+            let previous = doc.layers[index]
+            action(&doc.layers[index])
+            if !preservingPaperPlacement, previous.kind == .paper,
+               previous.center != doc.layers[index].center || previous.size != doc.layers[index].size
+                || previous.rotation != doc.layers[index].rotation {
+                doc.layers[index].paperPlacement = nil
+            }
+        }
     }
 
     func resizeCanvas(_ size: CGSize) {
@@ -352,9 +393,18 @@ nonisolated enum CanvasImageLoader {
         guard newSize != document.size else { return }
         mutate { doc in
             let sx = newSize.width / doc.size.width, sy = newSize.height / doc.size.height
-            for index in doc.layers.indices where !doc.layers[index].locked {
-                doc.layers[index].center.x *= sx; doc.layers[index].center.y *= sy
-                doc.layers[index].size.width *= min(sx, sy); doc.layers[index].size.height *= min(sx, sy)
+            // Preserve photo size relative to the artboard's short edge. Taking the
+            // smaller per-step scale would shrink a layer on every ratio round trip.
+            let scale = min(newSize.width, newSize.height) / min(doc.size.width, doc.size.height)
+            for index in doc.layers.indices {
+                if doc.layers[index].kind == .paper,
+                   let placement = doc.layers[index].paperPlacement {
+                    doc.layers[index].center = CGPoint(x: newSize.width / 2, y: newSize.height / 2)
+                    doc.layers[index].size = paperSize(for: doc.layers[index], in: newSize, placement: placement)
+                } else if !doc.layers[index].locked {
+                    doc.layers[index].center.x *= sx; doc.layers[index].center.y *= sy
+                    doc.layers[index].size.width *= scale; doc.layers[index].size.height *= scale
+                }
             }
             doc.size = newSize
         }
@@ -383,9 +433,15 @@ nonisolated enum CanvasImageLoader {
                              y: (newSize.height - oldSize.height) / 2)
         mutate { doc in
             doc.size = newSize
-            for index in doc.layers.indices where !doc.layers[index].locked {
-                doc.layers[index].center.x += offset.x
-                doc.layers[index].center.y += offset.y
+            for index in doc.layers.indices {
+                if doc.layers[index].kind == .paper,
+                   let placement = doc.layers[index].paperPlacement {
+                    doc.layers[index].center = CGPoint(x: newSize.width / 2, y: newSize.height / 2)
+                    doc.layers[index].size = paperSize(for: doc.layers[index], in: newSize, placement: placement)
+                } else if !doc.layers[index].locked {
+                    doc.layers[index].center.x += offset.x
+                    doc.layers[index].center.y += offset.y
+                }
             }
         }
         fitRequest += 1
@@ -393,13 +449,13 @@ nonisolated enum CanvasImageLoader {
 
     @discardableResult func addPaper(_ style: CanvasPaperStyle) -> Bool {
         guard paperCount < Self.maximumPaperLayers else {
-            message = "底图最多添加 \(Self.maximumPaperLayers) 层。"
+            message = "纸张最多添加 \(Self.maximumPaperLayers) 层。"
             return false
         }
         let layer = CanvasLayer(name: style.rawValue, kind: .paper,
                                 texture: CanvasImageLoader.paperTexture(style),
                                 center: CGPoint(x: document.size.width / 2, y: document.size.height / 2),
-                                size: document.size, color: style.color)
+                                size: document.size, color: style.color, paperPlacement: .cover)
         mutate { doc in
             let firstPhoto = doc.layers.firstIndex { $0.kind == .photo } ?? doc.layers.count
             doc.layers.insert(layer, at: firstPhoto)
@@ -410,7 +466,7 @@ nonisolated enum CanvasImageLoader {
 
     private enum PaperDestination {
         case replace(UUID)
-        case append
+        case append(resetBase: Bool)
     }
 
     private func paperDestination(addingLayer: Bool) -> PaperDestination? {
@@ -424,13 +480,14 @@ nonisolated enum CanvasImageLoader {
             return .replace(target.id)
         }
         guard paperCount < Self.maximumPaperLayers else {
-            message = "底图最多添加 \(Self.maximumPaperLayers) 层。"
+            message = "纸张最多添加 \(Self.maximumPaperLayers) 层。"
             return nil
         }
-        return .append
+        return .append(resetBase: !addingLayer)
     }
 
-    func usePaperImage(at url: URL, name: String, libraryID: UUID? = nil, addingLayer: Bool = false) {
+    func usePaperImage(at url: URL, name: String, libraryID: UUID? = nil, addingLayer: Bool = false,
+                       placement: CanvasPaperPlacement = .contain, onSuccess: (() -> Void)? = nil) {
         guard !isLoading, !isExporting, let destination = paperDestination(addingLayer: addingLayer) else { return }
         let revision = documentRevision
         isLoading = true
@@ -446,7 +503,9 @@ nonisolated enum CanvasImageLoader {
                     return
                 }
                 self.installPaper(name: name, image: loaded.image, preview: loaded.preview,
-                                  color: .white, libraryID: libraryID, destination: destination)
+                                  color: .white, source: loaded.url, libraryID: libraryID, destination: destination,
+                                  placement: placement)
+                onSuccess?()
             }
         }
     }
@@ -455,18 +514,19 @@ nonisolated enum CanvasImageLoader {
     func usePaperColor(_ color: CanvasColor, name: String, libraryID: UUID? = nil, addingLayer: Bool = false) -> Bool {
         guard !isLoading, !isExporting, let destination = paperDestination(addingLayer: addingLayer) else { return false }
         installPaper(name: name, image: nil, preview: nil, color: color,
-                     libraryID: libraryID, destination: destination)
+                     libraryID: libraryID, destination: destination, placement: .cover)
         return true
     }
 
     private func installPaper(name: String, image: CGImage?, preview: CGImage?,
-                              color: CanvasColor, libraryID: UUID?, destination: PaperDestination) {
+                              color: CanvasColor, source: URL? = nil, libraryID: UUID?, destination: PaperDestination,
+                              placement: CanvasPaperPlacement) {
         var layer = CanvasLayer(name: name, kind: .paper, image: image, previewImage: preview,
                                 center: CGPoint(x: document.size.width / 2, y: document.size.height / 2),
-                                size: document.size, color: color, paperLibraryID: libraryID)
-        if let image {
-            layer.size = fittedSize(aspect: CGFloat(image.width) / CGFloat(image.height),
-                                    in: document.size, fill: true)
+                                size: document.size, color: color, paperSourceURL: source, paperLibraryID: libraryID,
+                                paperPlacement: placement)
+        if image != nil {
+            layer.size = paperSize(for: layer, in: document.size, placement: placement)
         }
         switch destination {
         case .replace(let id):
@@ -474,9 +534,15 @@ nonisolated enum CanvasImageLoader {
                   document.layers[index].kind == .paper, !document.layers[index].locked else { return }
             layer.id = id
             mutate { $0.layers[index] = layer }
-        case .append:
+        case .append(let resetBase):
             guard paperCount < Self.maximumPaperLayers else { return }
             mutate { doc in
+                // A regular library click replaces a plain base. An explicit
+                // extra layer or drop retains the base underneath the paper.
+                if resetBase {
+                    doc.background = .white
+                    doc.backgroundIsExplicit = false
+                }
                 let firstPhoto = doc.layers.firstIndex(where: { $0.kind == .photo }) ?? doc.layers.count
                 doc.layers.insert(layer, at: firstPhoto)
             }
@@ -508,9 +574,13 @@ nonisolated enum CanvasImageLoader {
                 layer.name = name
                 layer.image = image
                 layer.previewImage = preview
-                layer.size = wasDefaultBackground
-                    ? fittedSize(aspect: aspect, in: doc.size, fill: true)
-                    : CGSize(width: layer.size.width, height: layer.size.width / aspect)
+                if let placement = layer.paperPlacement {
+                    layer.size = paperSize(for: layer, in: doc.size, placement: placement)
+                } else if wasDefaultBackground {
+                    layer.size = fittedSize(aspect: aspect, in: doc.size, fill: true)
+                } else {
+                    layer.size = CGSize(width: layer.size.width, height: layer.size.width / aspect)
+                }
                 doc.layers[index] = layer
             }
             return doc
@@ -523,7 +593,7 @@ nonisolated enum CanvasImageLoader {
     }
 
     func importImages(as kind: CanvasLayerKind = .photo) {
-        let panel = NSOpenPanel()
+        let panel = AppFilePanels.open(title: kind == .photo ? "导入画布照片" : "导入纸张图片", prompt: "导入")
         panel.allowedContentTypes = [.image]; panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.message = kind == .photo ? "选择要放入画布的照片" : "选择纸张纹理或背景图片"
@@ -531,12 +601,13 @@ nonisolated enum CanvasImageLoader {
     }
 
     func importURLs(_ urls: [URL], as kind: CanvasLayerKind = .photo, at point: CGPoint? = nil,
-                    projectMode: ProjectImportMode? = nil) {
+                    projectMode: ProjectImportMode? = nil,
+                    paperPlacement: CanvasPaperPlacement = .contain) {
         guard !urls.isEmpty, !isLoading else { return }
         isLoading = true
         let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
         DispatchQueue.global(qos: .userInitiated).async {
-            let loaded = urls.compactMap { CanvasImageLoader.load($0) }
+            let loaded = urls.compactMap { kind == .photo ? CanvasImageLoader.loadPhoto($0) : CanvasImageLoader.load($0) }
             accessed.forEach { $0.stopAccessingSecurityScopedResource() }
             DispatchQueue.main.async {
                 let failures = urls.count - loaded.count
@@ -547,28 +618,28 @@ nonisolated enum CanvasImageLoader {
                 }
                 if projectMode == .replace {
                     self.beginContinuousChange()
-                    self.mutate { $0.layers.removeAll() }
-                    self.selectedID = nil
+                    self.clear()
                 }
-                self.addLoadedImages(loaded, as: kind, at: point)
+                self.addLoadedImages(loaded, as: kind, at: point, paperPlacement: paperPlacement)
                 self.isLoading = false
                 if failures > 0 { self.message = "有 \(failures) 个文件未能读取。请使用 PNG、JPEG、HEIC 或 TIFF 图片，单张图片不超过 1.6 亿像素。" }
             }
         }
     }
 
-    func addLoadedImages(_ loaded: [CanvasLoadedImage], as kind: CanvasLayerKind, at point: CGPoint? = nil) {
+    func addLoadedImages(_ loaded: [CanvasLoadedImage], as kind: CanvasLayerKind, at point: CGPoint? = nil,
+                         paperPlacement: CanvasPaperPlacement = .contain) {
         guard !loaded.isEmpty else { return }
         let assets: ArraySlice<CanvasLoadedImage>
         if kind == .paper {
             let available = max(0, Self.maximumPaperLayers - paperCount)
             guard available > 0 else {
-                message = "底图最多添加 \(Self.maximumPaperLayers) 层。"
+                message = "纸张最多添加 \(Self.maximumPaperLayers) 层。"
                 return
             }
             assets = loaded.prefix(available)
             if loaded.count > available {
-                message = "已添加 \(available) 张底图，底图最多保留 \(Self.maximumPaperLayers) 层。"
+                message = "已添加 \(available) 张纸张，纸张最多保留 \(Self.maximumPaperLayers) 层。"
             }
         } else {
             assets = loaded[...]
@@ -576,17 +647,24 @@ nonisolated enum CanvasImageLoader {
         let wasEmpty = photoCount == 0
         beginContinuousChange()
         for (index, asset) in assets.enumerated() {
-            let aspect = CGFloat(asset.image.width) / CGFloat(asset.image.height)
+            let aspect = asset.size.width / asset.size.height
             let width = min(document.size.width * 0.42, document.size.height * 0.7 * aspect)
             let offset = CGFloat(index % 8) * 20
-            let center = point.map { CGPoint(x: $0.x + offset, y: $0.y + offset) }
-                ?? CGPoint(x: document.size.width / 2 + offset, y: document.size.height / 2 + offset)
-            let image = NSImage(cgImage: asset.image, size: CGSize(width: asset.image.width, height: asset.image.height))
-            let layer = CanvasLayer(name: asset.url.lastPathComponent, kind: kind,
+            let center = kind == .paper
+                ? CGPoint(x: document.size.width / 2, y: document.size.height / 2)
+                : point.map { CGPoint(x: $0.x + offset, y: $0.y + offset) }
+                    ?? CGPoint(x: document.size.width / 2 + offset, y: document.size.height / 2 + offset)
+            let image = NSImage(cgImage: asset.image, size: asset.size)
+            var layer = CanvasLayer(name: asset.url.lastPathComponent, kind: kind,
                                     image: asset.image, previewImage: asset.preview,
-                                    photo: kind == .photo ? StitchItem(url: asset.url, image: image) : nil,
+                                    photo: kind == .photo ? StitchItem(url: asset.url, image: image, source: asset.source) : nil,
                                     center: center,
-                                    size: kind == .paper ? fittedSize(aspect: aspect, in: document.size) : CGSize(width: width, height: width / aspect))
+                                    size: kind == .paper ? document.size : CGSize(width: width, height: width / aspect),
+                                    paperSourceURL: kind == .paper ? asset.url : nil,
+                                    paperPlacement: kind == .paper ? paperPlacement : nil)
+            if kind == .paper {
+                layer.size = paperSize(for: layer, in: document.size, placement: paperPlacement)
+            }
             mutate { doc in
                 if kind == .paper {
                     // Paint order is bottom-to-top: insert after existing
@@ -637,7 +715,9 @@ nonisolated enum CanvasImageLoader {
             let ratios = indices.map { index -> CGFloat in
                 let layer = doc.layers[index]
                 let aspect: CGFloat
-                if let image = layer.image {
+                if let photo = layer.photo, photo.source != nil {
+                    aspect = photo.displayAspect
+                } else if let image = layer.image {
                     aspect = CGFloat(image.width) / CGFloat(image.height)
                 } else {
                     aspect = layer.size.width / max(0.000001, layer.size.height)
@@ -667,8 +747,51 @@ nonisolated enum CanvasImageLoader {
         return CGSize(width: max(1, width), height: max(1, width / max(0.001, aspect)))
     }
 
+    private func paperSize(for layer: CanvasLayer, in canvas: CGSize,
+                           placement: CanvasPaperPlacement) -> CGSize {
+        guard let image = layer.image else { return canvas }
+        let aspect = CGFloat(image.width) / CGFloat(image.height)
+        let radians = layer.rotation * .pi / 180
+        let cosine = abs(cos(radians)), sine = abs(sin(radians))
+        let width: CGFloat
+        if placement == .contain {
+            width = min(canvas.width / (cosine + sine / aspect),
+                        canvas.height / (sine + cosine / aspect))
+        } else {
+            width = max(cosine * canvas.width + sine * canvas.height,
+                        aspect * (sine * canvas.width + cosine * canvas.height))
+        }
+        return CGSize(width: width, height: width / aspect)
+    }
+
+    func setSelectedPaperPlacement(_ placement: CanvasPaperPlacement) {
+        guard let layer = selectedLayer, layer.kind == .paper else { return }
+        let canvas = document.size
+        editLayer(layer.id, preservingPaperPlacement: true) { paper in
+            paper.paperPlacement = placement
+            paper.center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+            paper.size = paperSize(for: paper, in: canvas, placement: placement)
+        }
+    }
+
+    func rotateSelectedPaper90() {
+        guard let layer = selectedLayer, layer.kind == .paper, layer.image != nil else { return }
+        let canvas = document.size
+        editLayer(layer.id, preservingPaperPlacement: true) { paper in
+            paper.rotation = (paper.rotation + 90).truncatingRemainder(dividingBy: 360)
+            if let placement = paper.paperPlacement {
+                paper.center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+                paper.size = paperSize(for: paper, in: canvas, placement: placement)
+            }
+        }
+    }
+
     func fitSelected(fill: Bool) {
         guard let layer = selectedLayer else { return }
+        if layer.kind == .paper {
+            setSelectedPaperPlacement(fill ? .cover : .contain)
+            return
+        }
         let size = layer.preservesAspect ? fittedSize(aspect: layer.size.width / layer.size.height, in: document.size, fill: fill) : document.size
         let center = CGPoint(x: document.size.width / 2, y: document.size.height / 2)
         editSelected { $0.size = size; $0.center = center; $0.rotation = 0 }
@@ -682,11 +805,12 @@ nonisolated enum CanvasImageLoader {
     func duplicateSelected() {
         guard var layer = selectedLayer else { return }
         if layer.kind == .paper && paperCount >= Self.maximumPaperLayers {
-            message = "底图最多添加 \(Self.maximumPaperLayers) 层。"
+            message = "纸张最多添加 \(Self.maximumPaperLayers) 层。"
             return
         }
         layer.id = UUID(); layer.name += " 副本"; layer.locked = false
         layer.center.x += 20; layer.center.y += 20
+        if layer.kind == .paper { layer.paperPlacement = nil }
         mutate { doc in
             let index = doc.layers.firstIndex(where: { $0.id == selectedID }) ?? doc.layers.count - 1
             doc.layers.insert(layer, at: min(doc.layers.count, index + 1))
@@ -739,7 +863,9 @@ nonisolated enum CanvasImageLoader {
     func updateCrop(_ item: StitchItem, layerID: UUID) {
         guard let image = item.displayImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         editLayer(layerID) {
-            $0.photo = item; $0.image = image; $0.previewImage = CanvasImageLoader.thumbnail(image)
+            var saved = item
+            if let original = $0.photo, original.source != nil { saved.image = original.image }
+            $0.photo = saved; $0.image = image; $0.previewImage = CanvasImageLoader.thumbnail(image)
             $0.size.height = $0.size.width * CGFloat(image.height) / CGFloat(image.width)
         }
     }
@@ -752,7 +878,7 @@ nonisolated enum CanvasImageLoader {
         isLoading = true
         let accessed = url.startAccessingSecurityScopedResource()
         DispatchQueue.global(qos: .userInitiated).async {
-            let loaded = CanvasImageLoader.load(url)
+            let loaded = CanvasImageLoader.loadPhoto(url)
             if accessed { url.stopAccessingSecurityScopedResource() }
             DispatchQueue.main.async {
                 defer { self.isLoading = false }
@@ -763,19 +889,60 @@ nonisolated enum CanvasImageLoader {
                     self.message = "无法读取替换照片，原照片保持不变。"
                     return
                 }
-                let image = NSImage(cgImage: loaded.image,
-                                    size: CGSize(width: loaded.image.width, height: loaded.image.height))
-                let item = StitchItem(url: loaded.url, image: image)
+                let image = NSImage(cgImage: loaded.image, size: loaded.size)
+                let item = StitchItem(url: loaded.url, image: image, source: loaded.source)
                 self.editLayer(layerID) {
                     $0.name = loaded.url.lastPathComponent
                     $0.photo = item
                     $0.image = loaded.image
                     $0.previewImage = loaded.preview
-                    $0.size.height = $0.size.width * CGFloat(loaded.image.height) / CGFloat(loaded.image.width)
+                    $0.size.height = $0.size.width * loaded.size.height / loaded.size.width
                 }
             }
         }
     }
 
-    func clear() { mutate { $0.layers.removeAll() }; selectedID = nil }
+    func replacePaperImage(with url: URL, layerID: UUID) {
+        guard !isLoading, !isExporting,
+              let layer = document.layers.first(where: { $0.id == layerID }),
+              layer.kind == .paper, !layer.locked else { return }
+        let revision = documentRevision
+        isLoading = true
+        let accessed = url.startAccessingSecurityScopedResource()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loaded = CanvasImageLoader.load(url)
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            DispatchQueue.main.async {
+                defer { self.isLoading = false }
+                guard self.documentRevision == revision,
+                      let current = self.document.layers.first(where: { $0.id == layerID }),
+                      current.kind == .paper, !current.locked else { return }
+                guard let loaded else {
+                    self.message = "无法读取替换纸张，原纸张保持不变。"
+                    return
+                }
+                let canvas = self.document.size
+                self.editLayer(layerID, preservingPaperPlacement: true) { paper in
+                    paper.name = loaded.url.deletingPathExtension().lastPathComponent
+                    paper.image = loaded.image
+                    paper.previewImage = loaded.preview
+                    paper.texture = nil
+                    paper.color = .white
+                    paper.paperLibraryID = nil
+                    paper.paperSourceURL = loaded.url
+                    if let placement = paper.paperPlacement {
+                        paper.size = self.paperSize(for: paper, in: canvas, placement: placement)
+                        paper.center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+                    } else {
+                        paper.size.height = paper.size.width * CGFloat(loaded.image.height) / CGFloat(loaded.image.width)
+                    }
+                }
+            }
+        }
+    }
+
+    func clear() {
+        mutate { $0 = CanvasDocument(size: $0.size) }
+        selectedID = nil
+    }
 }

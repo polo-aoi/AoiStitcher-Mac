@@ -247,17 +247,19 @@ enum ProjectPhotoGroupDragPayload {
 /// Mouse handling is native so a SwiftUI button or overlay cannot consume the
 /// drag threshold. A click selects; moving at least four points begins sorting.
 @MainActor class ProjectPhotoGroupHandleView: NSView, NSDraggingSource {
+    weak var groupLibrary: ProjectLibraryStore?
     var groupID: UUID?
     var memberCount = 0 {
         didSet {
             setAccessibilityLabel("照片组，\(memberCount) 张照片")
-            toolTip = "\(memberCount) 张照片；点击选中整组；拖动调整顺序"
+            updateToolTip()
         }
     }
     var isSelected = false { didSet { needsDisplay = true } }
     var isActive = true {
         didSet {
             guard oldValue != isActive else { return }
+            updateToolTip()
             if !isActive { finishDrag() }
             window?.invalidateCursorRects(for: self)
         }
@@ -278,7 +280,12 @@ enum ProjectPhotoGroupDragPayload {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityHelp("点击选中整组，按住拖动调整顺序")
-        toolTip = "点击选中整组；拖动调整顺序"
+        updateToolTip()
+    }
+
+    private func updateToolTip() {
+        let count = memberCount > 0 ? "\(memberCount) 张照片；" : ""
+        toolTip = isActive ? "\(count)点击选中整组；拖动调整顺序" : nil
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -289,9 +296,9 @@ enum ProjectPhotoGroupDragPayload {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        (isSelected ? NSColor.controlAccentColor.withAlphaComponent(0.06) : NSColor.controlBackgroundColor).setFill()
+        (isSelected ? AppPalette.nsAccent.withAlphaComponent(0.06) : AppPalette.nsSurface).setFill()
         dirtyRect.intersection(bounds).fill()
-        (isSelected ? NSColor.controlAccentColor : NSColor.secondaryLabelColor).setFill()
+        (isSelected ? AppPalette.nsAccent : NSColor.secondaryLabelColor).setFill()
         let gripY = bounds.midY - 6.25
         for row in 0..<3 {
             for column in 0..<2 {
@@ -353,10 +360,10 @@ enum ProjectPhotoGroupDragPayload {
         let count = memberCount
         let image = NSImage(size: size, flipped: true) { _ in
             let rect = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)
-            NSColor.controlBackgroundColor.setFill()
+            AppPalette.nsSurface.setFill()
             let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
             path.fill()
-            NSColor.controlAccentColor.setStroke()
+            AppPalette.nsAccent.setStroke()
             path.lineWidth = 1
             path.stroke()
             let text = "\(count) 张照片" as NSString
@@ -368,10 +375,17 @@ enum ProjectPhotoGroupDragPayload {
                                  y: (size.height - textSize.height) / 2), withAttributes: attributes)
             return true
         }
-        let point = convert(event.locationInWindow, from: nil)
+        let source: NSView & NSDraggingSource
+        if let groupLibrary {
+            guard let viewport = ProjectGroupReorderView(handle: self, library: groupLibrary) else { finishDrag(); return }
+            source = viewport
+        } else {
+            source = self
+        }
+        let point = source.convert(event.locationInWindow, from: nil)
         item.setDraggingFrame(CGRect(x: point.x - 14, y: point.y - size.height / 2,
                                      width: size.width, height: size.height), contents: image)
-        let session = beginDraggingSession(with: [item], event: event, source: self)
+        let session = source.beginDraggingSession(with: [item], event: event, source: source)
         session.animatesToStartingPositionsOnCancelOrFail = false
         session.draggingFormation = .none
     }
@@ -401,5 +415,133 @@ enum ProjectPhotoGroupDragPayload {
         onDragBegan = nil
         onDragEnded = nil
         discardCursorRects()
+    }
+}
+
+/// Photo insertion and whole-group reordering share the same lazy row geometry.
+struct ProjectGroupListLayout {
+    static let spacing: CGFloat = 4
+    let count: Int
+    private let stride: CGFloat
+
+    init(thumbnailSize: CGFloat, count: Int) {
+        self.count = count
+        stride = ProjectMaterialLayout(thumbnailSize: thumbnailSize).groupRowHeight + Self.spacing
+    }
+
+    func nearestSlot(to y: CGFloat) -> Int {
+        min(count, max(0, Int(((y - Self.spacing / 2) / stride).rounded())))
+    }
+
+    func line(at slot: Int) -> CGFloat { Self.spacing / 2 + CGFloat(slot) * stride }
+
+    static func autoscroll(_ scroll: NSScrollView, at point: CGPoint) {
+        guard let document = scroll.documentView else { return }
+        let clip = scroll.contentView
+        let y = point.y - clip.bounds.minY
+        let step: CGFloat = y < 24 ? -14 : (y > clip.bounds.height - 24 ? 14 : 0)
+        guard step != 0 else { return }
+        let top = min(max(0, document.bounds.height - clip.bounds.height), max(0, clip.bounds.minY + step))
+        if top != clip.bounds.minY {
+            clip.scroll(to: CGPoint(x: clip.bounds.minX, y: top))
+            scroll.reflectScrolledClipView(clip)
+        }
+    }
+}
+
+/// Own the session at the viewport, not on a lazy row which can be recycled
+/// during autoscroll. The same slot calculation drives the line and the drop.
+@MainActor final class ProjectGroupReorderView: NSView, NSDraggingSource {
+    static let spacing = ProjectGroupListLayout.spacing
+    private weak var scroll: NSScrollView?
+    private weak var library: ProjectLibraryStore?
+    private weak var handle: ProjectPhotoGroupHandleView?
+    private let projectID: UUID
+    private let sourceID: UUID
+    private var boundsObserver: NSObjectProtocol?
+    private(set) var insertionY: CGFloat? { didSet { needsDisplay = true } }
+
+    override var isFlipped: Bool { true }
+
+    init?(handle: ProjectPhotoGroupHandleView, library: ProjectLibraryStore) {
+        guard let scroll = handle.enclosingScrollView, let document = library.currentProject,
+              let id = handle.groupID, document.groups.contains(where: { $0.id == id }) else { return nil }
+        self.handle = handle
+        self.scroll = scroll
+        self.library = library
+        self.projectID = document.id
+        self.sourceID = id
+        let clip = scroll.contentView
+        super.init(frame: clip.bounds)
+        registerForDraggedTypes([ProjectPhotoGroupDragPayload.type])
+        clip.addSubview(self, positioned: .above, relativeTo: nil)
+        clip.postsBoundsChangedNotifications = true
+        boundsObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification,
+                                                                object: clip, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let clip = self.scroll?.contentView else { return }
+                self.frame = clip.bounds
+            }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let insertionY else { return }
+        AppPalette.nsAccent.setFill()
+        NSRect(x: Self.spacing, y: insertionY - 1.5, width: bounds.width - 2 * Self.spacing, height: 3).fill()
+    }
+
+    private func proposal(_ sender: NSDraggingInfo, autoscroll: Bool = false) -> (target: UUID, before: Bool)? {
+        guard sender.draggingSource as? ProjectGroupReorderView === self,
+              ProjectPhotoGroupDragPayload.id(from: sender.draggingPasteboard) == sourceID,
+              let project = library?.currentProject, project.id == projectID,
+              let source = project.groups.firstIndex(where: { $0.id == sourceID }),
+              let scroll, let document = scroll.documentView, window != nil, !isHiddenOrHasHiddenAncestor else { return nil }
+        let clip = scroll.contentView
+        let point = clip.convert(sender.draggingLocation, from: nil)
+        guard clip.bounds.contains(point) else { return nil }
+        if autoscroll { ProjectGroupListLayout.autoscroll(scroll, at: point) }
+        let layout = ProjectGroupListLayout(thumbnailSize: CGFloat(project.groupThumbnailSize), count: project.groups.count)
+        let slot = layout.nearestSlot(to: document.convert(sender.draggingLocation, from: nil).y)
+        guard slot != source, slot != source + 1 else { return nil }
+        let before = slot < source
+        let target = project.groups[before ? slot : slot - 1].id
+        let line = layout.line(at: slot)
+        let localY = convert(CGPoint(x: 0, y: line), from: document).y
+        insertionY = min(max(1.5, localY), bounds.height - 1.5)
+        return (target, before)
+    }
+
+    override func wantsPeriodicDraggingUpdates() -> Bool { true }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard proposal(sender, autoscroll: true) != nil else { insertionY = nil; return [] }
+        return .move
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { insertionY = nil }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { proposal(sender) != nil }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer { insertionY = nil }
+        guard let result = proposal(sender) else { return false }
+        return library?.moveGroup(sourceID, relativeTo: result.target, before: result.before) == true
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .move : []
+    }
+    func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        finish()
+    }
+    func finish() {
+        if let boundsObserver { NotificationCenter.default.removeObserver(boundsObserver) }
+        boundsObserver = nil
+        handle?.finishDrag()
+        handle = nil
+        scroll = nil
+        unregisterDraggedTypes()
+        removeFromSuperview()
     }
 }

@@ -18,7 +18,7 @@ private struct LongStitchFloatingPhoto: View {
     var body: some View {
         Image(nsImage: image).resizable().scaledToFit()
             .frame(width: size.width, height: size.height)
-            .overlay { Rectangle().strokeBorder(Color.accentColor, lineWidth: 2) }
+            .overlay { Rectangle().strokeBorder(AppPalette.accent, lineWidth: 2) }
             .position(display.center)
             .allowsHitTesting(false)
             .transaction { $0.animation = nil }
@@ -28,8 +28,51 @@ private struct LongStitchFloatingPhoto: View {
 // ==========================================
 // 2. 主界面
 // ==========================================
+/// Decode in selection order off the main thread. A failed batch cannot partially
+/// replace the current composition, including when the user adds from Finder.
+nonisolated struct LongStitchImageBatch {
+    let images: [CanvasLoadedImage]
+    let failedNames: [String]
+
+    init(_ urls: [URL]) {
+        var loaded: [CanvasLoadedImage] = []
+        var failed: [String] = []
+        for url in urls {
+            let image: CanvasLoadedImage? = autoreleasepool {
+                let accessing = url.startAccessingSecurityScopedResource()
+                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+                return CanvasImageLoader.loadPhoto(url, maximum: 768)
+            }
+            if let image { loaded.append(image) }
+            else { failed.append(url.lastPathComponent) }
+        }
+        images = failed.isEmpty ? loaded : []
+        failedNames = failed
+    }
+
+    var failureMessage: String? {
+        guard !failedNames.isEmpty else { return nil }
+        let names = failedNames.prefix(3).joined(separator: "、")
+        let suffix = failedNames.count > 3 ? "等 \(failedNames.count) 张照片" : ""
+        return "无法读取 \(names)\(suffix)。本次未导入，原有长图保持不变。"
+    }
+
+    @MainActor func items() -> [StitchItem] {
+        images.map { loaded in
+            StitchItem(url: loaded.url, image: NSImage(cgImage: loaded.image, size: loaded.size), source: loaded.source)
+        }
+    }
+}
+
 struct LongStitchView: View {
     var isActive: Bool = true
+    var chooseReplacement: (URL) -> URL? = { currentURL in
+        let panel = AppFilePanels.open(title: "替换照片", prompt: "替换照片")
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image]
+        panel.directoryURL = currentURL.deletingLastPathComponent()
+        return panel.runModal() == .OK ? panel.url : nil
+    }
     @EnvironmentObject private var projectLibrary: ProjectLibraryStore
     @EnvironmentObject private var projectBridge: ProjectEditorBridge
     @State private var images: [StitchItem] = []
@@ -37,11 +80,10 @@ struct LongStitchView: View {
     @State private var localImportCount = 0
     @State private var acceptsFileDrops = false
     @State private var fileDropGeneration = UUID()
-    @ObservedObject private var preferences = LongStitchPreferences.shared
+    @ObservedObject var preferences = LongStitchPreferences.shared
 
-    // 💡 记忆储存：外观主题仅保留 1:浅色, 2:深色 (默认浅色)
-    @AppStorage("colorSchemeStyle") private var colorSchemeStyle: Int = 1
-    @AppStorage("lastExportDir") private var lastExportDir: String = ""
+    @AppStorage("colorSchemeStyle") private var colorSchemeStyle = AppPreferences.defaultTheme
+    @AppStorage(AppPreferences.lastExportFolderKey) private var lastExportDir: String = ""
     @AppStorage("longStitchPanHintSeen.v1") private var panHintSeen = false
 
     @State private var editingItem: StitchItem?
@@ -56,9 +98,7 @@ struct LongStitchView: View {
     @State private var isPanMouseSequenceActive = false
     @State private var panStartPoint: NSPoint?
     @State private var panStartOrigin: NSPoint?
-    @State private var isRightMousePanning = false
-    @State private var rightPanStartPoint: NSPoint?
-    @State private var rightPanStartOrigin: NSPoint?
+    @State private var rightPress: LongStitchRightPress?
     @State private var isPanHintHighlighted = false
     @State private var eventMonitor: Any?
     @State private var dragCandidateID: UUID?
@@ -76,11 +116,10 @@ struct LongStitchView: View {
     @State private var watermarkFrames: [LongStitchEdge: CGRect] = [:]
     @State private var watermarkDrag: LongStitchWatermarkDrag?
     @State private var photoFrames: [UUID: CGRect] = [:]
-    @State private var toolbarFrameInViewport = CGRect.zero
-    @State private var selectedToolbarSize = CGSize(width: 80, height: 34)
+    @State private var toolbarCoordinateView: NSView?
+    @State private var selectedToolbarSize = CGSize(width: 115, height: 36)
 
     @State private var isExporting = false
-    @State private var showingExportSettings = false
     @State private var exportSucceeded = false
     @State private var showingExportAlert = false
     @State private var exportAlertTitle = ""
@@ -88,58 +127,29 @@ struct LongStitchView: View {
 
     private var canImportDroppedImages: Bool {
         isActive && editingItem == nil && !projectImportInProgress
-            && localImportCount == 0 && !isExporting
-    }
-
-    // 强制返回指定的 ColorScheme
-    var currentColorScheme: ColorScheme {
-        return colorSchemeStyle == 2 ? .dark : .light
+            && localImportCount == 0 && !isExporting && projectBridge.request == nil
     }
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                EditorSidebarHeader {
-                    Button(action: importPhotos) {
-                        Label("添加照片", systemImage: "photo.badge.plus").frame(maxWidth: .infinity)
-                    }.buttonStyle(.borderedProminent).help("添加照片")
-                }
-                Divider()
-                LongStitchSidebar(preferences: preferences,
-                                  selectedWatermarkEdge: $selectedWatermarkEdge,
-                                  canvasLayout: images.isEmpty ? nil : canvasLayout,
-                                  onLocateWatermark: locateWatermark,
-                                  watermarkEditorRequestID: watermarkEditorRequestID)
-                    .frame(maxHeight: .infinity)
-                Divider()
-                EditorActionBar(isExporting: isExporting, disabled: images.isEmpty,
-                                clear: clearCanvas, export: exportFinalImage,
-                                settings: { showingExportSettings = true })
-                    .popover(isPresented: $showingExportSettings) {
-                        LongStitchExportSettingsView(preferences: preferences, outputSize: outputSizeDescription)
-                    }
-            }
-            .frame(width: EditorStyle.sidebarWidth)
-            .background(Color(NSColor.windowBackgroundColor))
-            Divider()
-            VStack(spacing: 0) {
                 EditorToolbar {
-                    Text("\(images.count) 张照片").font(.callout).foregroundStyle(.secondary)
-                    Spacer()
-                    Text(canvasInteractionHint)
-                        .font(.caption.weight(isPanHintHighlighted ? .semibold : .regular))
-                        .foregroundStyle(isPanHintHighlighted ? Color.accentColor : Color.secondary)
-                        .animation(.easeInOut(duration: 0.25), value: isPanHintHighlighted)
-                        .help(canvasInteractionHelp)
-                        .task(id: images.isEmpty) {
-                            guard !images.isEmpty, !panHintSeen else { return }
-                            panHintSeen = true
-                            isPanHintHighlighted = true
-                            try? await Task.sleep(for: .seconds(4))
-                            guard !Task.isCancelled else { return }
-                            isPanHintHighlighted = false
-                        }
-                    Button(action: fitToScreen) { Label("适合窗口", systemImage: "viewfinder") }.help("适合窗口")
+                    Text("\(images.count) 张照片").font(.callout).foregroundStyle(.secondary).fixedSize()
+                    Spacer(minLength: 0)
+                    LongStitchNavigationHint(input: settings.interaction)
+                    .font(.caption.weight(isPanHintHighlighted ? .semibold : .regular))
+                    .foregroundStyle(isPanHintHighlighted ? AppPalette.accent : Color.secondary)
+                    .animation(.easeInOut(duration: 0.25), value: isPanHintHighlighted)
+                    .task(id: images.isEmpty) {
+                        guard !images.isEmpty, !panHintSeen else { return }
+                        panHintSeen = true
+                        isPanHintHighlighted = true
+                        try? await Task.sleep(for: .seconds(4))
+                        guard !Task.isCancelled else { return }
+                        isPanHintHighlighted = false
+                    }
+                    Button(action: fitToScreen) { Label("适合窗口", systemImage: "viewfinder") }
+                        .fixedSize().help("将画布放回窗口中心")
                     Text(canvasScale < 0.01 ? String(format: "%.1f%%", canvasScale * 100) : "\(Int(canvasScale * 100))%").font(.callout.monospacedDigit()).frame(width: 48)
                 }
                 Divider()
@@ -147,7 +157,7 @@ struct LongStitchView: View {
                     let entries = canvasEntries
                     let layout = canvasLayout
                     ZStack(alignment: .topLeading) {
-                        Color(NSColor.controlBackgroundColor)
+                        AppPalette.surface
                         LongStitchViewport(canvasSize: layout.canvasSize,
                                            scrollView: $hostingScrollView,
                                            scale: $canvasScale,
@@ -169,14 +179,9 @@ struct LongStitchView: View {
                            frame.intersects(CGRect(origin: .zero, size: viewport.size)) {
                             selectedImageToolbar(item)
                                 .fixedSize()
-                                .background {
-                                    GeometryReader { geometry in
-                                        Color.clear
-                                            .preference(key: SelectedImageToolbarSizePreferenceKey.self,
-                                                        value: geometry.size)
-                                            .preference(key: LongStitchToolbarFramePreferenceKey.self,
-                                                        value: geometry.frame(in: .named("long-stitch-viewport")))
-                                    }
+                                .background { LongStitchViewportReader(view: $toolbarCoordinateView) }
+                                .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
+                                    if size.width > 0, size.height > 0 { selectedToolbarSize = size }
                                 }
                                 .position(SelectedImageToolbarPlacement.position(
                                     for: frame,
@@ -203,12 +208,7 @@ struct LongStitchView: View {
                     }
                     .frame(width: viewport.size.width, height: viewport.size.height)
                     .clipped()
-                    .coordinateSpace(name: "long-stitch-viewport")
                     .background { LongStitchViewportReader(view: $viewportCoordinateView) }
-                    .onPreferenceChange(LongStitchToolbarFramePreferenceKey.self) { toolbarFrameInViewport = $0 }
-                    .onPreferenceChange(SelectedImageToolbarSizePreferenceKey.self) { size in
-                        if size.width > 0, size.height > 0 { selectedToolbarSize = size }
-                    }
                     .onChange(of: viewport.size) { _, _ in refreshCanvasGeometry() }
                     .onChange(of: canvasCoordinateView) { _, _ in refreshCanvasGeometry() }
                     .onChange(of: viewportCoordinateView) { _, _ in refreshCanvasGeometry() }
@@ -217,6 +217,14 @@ struct LongStitchView: View {
                 // they cannot claim Finder drags above the visible editor.
                 .onDrop(of: canImportDroppedImages ? [UTType.fileURL.identifier] : [],
                         isTargeted: nil, perform: receiveFileDrop)
+                .overlay {
+                    EditorMaterialDestination(operation: .longStitch, isActive: canImportDroppedImages,
+                                              library: projectLibrary) { urls in
+                        if !projectBridge.send(operation: .longStitch, urls: urls) {
+                            showImportError("长图正在处理，请稍后再拖入照片。")
+                        }
+                    }
+                }
                 .allowsHitTesting(isActive)
             }
             .onAppear { if isActive { setupEventMonitor() } }
@@ -224,8 +232,39 @@ struct LongStitchView: View {
             .onChange(of: isActive) { _, active in
                 if active { setupEventMonitor() } else { removeEventMonitor() }
             }
+            Divider()
+            VStack(spacing: 0) {
+                EditorSidebarHeader {
+                    Button(action: importPhotos) {
+                        Label("添加照片", systemImage: "photo.badge.plus").frame(maxWidth: .infinity)
+                    }.buttonStyle(.appPrimary).help("添加照片")
+                        .disabled(!canImportDroppedImages)
+                }
+                Divider()
+                LongStitchSidebar(preferences: preferences,
+                                  selectedWatermarkEdge: $selectedWatermarkEdge,
+                                  canvasLayout: images.isEmpty ? nil : canvasLayout,
+                                  onLocateWatermark: locateWatermark,
+                                  watermarkEditorRequestID: watermarkEditorRequestID)
+                    .frame(maxHeight: .infinity)
+                Divider()
+                EditorActionBar(isExporting: isExporting, disabled: images.isEmpty || !canImportDroppedImages,
+                                requiresClearConfirmation: projectBridge.status(for: .longStitch).hasUnexportedChanges,
+                                clear: clearCanvas, export: exportFinalImage,
+                                settingsControl: EditorSettingsPanelButton(
+                                    isEnabled: canImportDroppedImages,
+                                    contentRevision: "\(images.map(\.displayAspect))",
+                                    panelSize: CGSize(width: 360, height: 340),
+                                    content: { dismiss in
+                                        ExportSettingsView(workspace: .longStitch, preferences: preferences,
+                                                                     aspects: images.map(\.displayAspect),
+                                                                     onDone: dismiss)
+                                    }))
+            }
+            .frame(width: EditorStyle.sidebarWidth)
+            .background(AppPalette.background)
         }
-        .preferredColorScheme(currentColorScheme)
+        .preferredColorScheme(AppPalette.preferredScheme(colorSchemeStyle))
         .onReceive(projectBridge.$request) { request in
             guard request?.operation == .longStitch else { return }
             DispatchQueue.main.async { receiveProjectImages() }
@@ -288,11 +327,13 @@ struct LongStitchView: View {
                 selectedWatermarkEdge = nil
                 finishWatermarkDrag()
             }
-            if old.panKey != new.panKey { setPanKeyPressed(false) }
-            if !new.keyboardPanEnabled { setPanKeyPressed(false) }
-            if !new.rightMousePanEnabled { finishRightMousePan() }
+            if old.interaction != new.interaction || layoutChanged {
+                finishRightMousePan()
+                setPanKeyPressed(false)
+            }
             if old.direction != new.direction ||
-                (new.validatedExportShortEdge != nil && old.validatedExportShortEdge != new.validatedExportShortEdge) {
+                old.exportEdge != new.exportEdge ||
+                (new.validatedExportPixels != nil && old.validatedExportPixels != new.validatedExportPixels) {
                 finishCanvasDrag()
                 setPanKeyPressed(false)
                 pendingContentAnchor = nil
@@ -308,10 +349,7 @@ struct LongStitchView: View {
         }
         .onChange(of: selectedWatermarkEdge) { _, new in
             if let drag = watermarkDrag, drag.edge != new { finishWatermarkDrag() }
-            if new != nil {
-                selectedImageID = nil
-                toolbarFrameInViewport = .zero
-            }
+            if new != nil { selectedImageID = nil }
         }
         .onChange(of: editingItem?.id) { _, new in
             if new != nil {
@@ -324,12 +362,16 @@ struct LongStitchView: View {
         }
         .sheet(item: $editingItem) { item in
             CropEditorView(item: item) { updated in
-                if let index = images.firstIndex(where: { $0.id == updated.id }) { images[index] = updated }
+                if let index = images.firstIndex(where: { $0.id == updated.id }) {
+                    var saved = updated
+                    saved.image = images[index].image
+                    images[index] = saved
+                }
                 editingItem = nil
             } onCancel: { editingItem = nil }.id(item.id)
         }
         .alert(exportAlertTitle, isPresented: $showingExportAlert) {
-            if exportSucceeded {
+            if exportSucceeded && !projectBridge.status(for: .longStitch).hasUnexportedChanges {
                 Button("保留画布", role: .cancel) {}
                 Button("清空画布", role: .destructive, action: clearCanvas)
             } else { Button("确定") {} }
@@ -351,27 +393,8 @@ struct LongStitchView: View {
 
     private var settings: LongStitchSettings { preferences.settings.sanitized() }
 
-    private var canvasInteractionHint: String {
-        var actions = [settings.wheelMode == .zoom ? "滚轮缩放" : "滚动平移 · \(settings.zoomModifier.title)+滚轮缩放"]
-        switch settings.panMode {
-        case .rightMouse: actions.append("右键拖动平移")
-        case .keyboard: actions.append("\(settings.panKey.title)+左键拖动平移")
-        }
-        return actions.joined(separator: " · ")
-    }
-
-    private var canvasInteractionHelp: String {
-        "\(canvasInteractionHint)。可在软件设置 → 长图拼接中更改；触控板双指捏合可缩放。"
-    }
-
     private var canvasLayout: LongStitchLayout {
         LongStitchLayout(aspects: canvasEntries.map { $0.item.displayAspect }, settings: settings)
-    }
-
-    private var outputSizeDescription: String {
-        guard !images.isEmpty else { return "" }
-        let size = canvasLayout.canvasSize
-        return "最终尺寸（含留白）：\(Int(ceil(size.width))) × \(Int(ceil(size.height))) px"
     }
 
     private func axisCoordinate(_ point: CGPoint) -> CGFloat {
@@ -415,9 +438,9 @@ struct LongStitchView: View {
     @ViewBuilder private func canvasEntryView(_ entry: LongStitchCanvasEntry, size: CGSize) -> some View {
         if entry.isPlaceholder {
             Rectangle()
-                .fill(Color.accentColor.opacity(0.08))
+                .fill(AppPalette.accent.opacity(0.08))
                 .overlay {
-                    Rectangle().strokeBorder(Color.accentColor.opacity(0.7),
+                    Rectangle().strokeBorder(AppPalette.accent.opacity(0.7),
                         style: StrokeStyle(lineWidth: 2 / max(0.001, canvasScale),
                                            dash: [8 / max(0.001, canvasScale)]))
                 }
@@ -425,10 +448,21 @@ struct LongStitchView: View {
                 .allowsHitTesting(false)
         } else {
             ZStack {
-                Image(nsImage: entry.item.displayImage).resizable().scaledToFit()
+                if let source = entry.item.source, entry.item.croppedImage == nil,
+                   let base = entry.item.image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    let frame = photoFrames[entry.id] ?? .zero
+                    let screen = viewportCoordinateView?.bounds ?? .zero
+                    let visible = screen.offsetBy(dx: -frame.minX, dy: -frame.minY)
+                        .applying(.init(scaleX: 1 / max(canvasScale, 0.001), y: 1 / max(canvasScale, 0.001)))
+                    AdaptivePhoto(base: base, url: isActive && !frame.isEmpty ? source.url : nil,
+                                  revision: source.revision, token: entry.id,
+                                  frame: CGRect(origin: .zero, size: size), visible: visible, magnification: canvasScale)
+                } else {
+                    Image(nsImage: entry.item.displayImage).resizable().scaledToFit()
+                }
                 if selectedImageID == entry.id {
                     Rectangle()
-                        .strokeBorder(Color.accentColor, lineWidth: 2 / max(0.001, canvasScale))
+                        .strokeBorder(AppPalette.accent, lineWidth: 2 / max(0.001, canvasScale))
                         .allowsHitTesting(false)
                 }
             }
@@ -438,16 +472,28 @@ struct LongStitchView: View {
     }
 
     private func selectedImageToolbar(_ item: StitchItem) -> some View {
-        HStack(spacing: 7) {
-            Button { editingItem = item } label: { Image(systemName: "crop") }
-                .accessibilityLabel("裁剪与水印")
-                .help("编辑这张照片的裁剪和水印")
-            Button { replacePhoto(item) } label: { Image(systemName: "photo.badge.arrow.down") }
-                .accessibilityLabel("替换照片")
-                .help("替换这张照片")
-            Button(role: .destructive) { removePhoto(item) } label: { Image(systemName: "trash") }
-                .accessibilityLabel("删除照片")
-                .help("删除这张照片")
+        HStack(spacing: 2) {
+            SelectedImageToolbarButton(symbol: "crop", title: "裁剪与水印",
+                                       hint: "裁剪图片或添加水印") {
+                guard canImportDroppedImages else { return }
+                localImportCount += 1
+                Task {
+                    defer { localImportCount -= 1 }
+                    do {
+                        let original = try await item.forEditing()
+                        if images.contains(where: { $0.id == item.id }) { editingItem = original }
+                    } catch {
+                        exportSucceeded = false
+                        exportAlertTitle = "无法读取原片"
+                        exportAlertMessage = error.localizedDescription
+                        showingExportAlert = true
+                    }
+                }
+            }
+            SelectedImageToolbarButton(symbol: "photo.badge.arrow.down", title: "替换照片",
+                                       hint: "切换图片") { replacePhoto(item) }
+            SelectedImageToolbarButton(symbol: "trash", title: "删除照片",
+                                       hint: "从拼图中删除图片", destructive: true) { removePhoto(item) }
         }
         .modifier(SelectedImageToolbarChrome())
         .accessibilityElement(children: .contain)
@@ -457,12 +503,14 @@ struct LongStitchView: View {
     private func clearCanvas() {
         finishCanvasDrag()
         finishWatermarkDrag()
+        finishRightMousePan()
+        setPanKeyPressed(false)
+        isPanMouseSequenceActive = false
         selectedWatermarkEdge = nil
         watermarkFrames = [:]
         images.removeAll()
         selectedImageID = nil
         photoFrames = [:]
-        toolbarFrameInViewport = .zero
         hostingScrollView?.magnification = 1
     }
 
@@ -500,41 +548,38 @@ struct LongStitchView: View {
     }
 
     private func replacePhoto(_ item: StitchItem) {
-        guard editingItem == nil else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.image]
-        panel.directoryURL = item.url.deletingLastPathComponent()
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard canImportDroppedImages, let url = chooseReplacement(item.url) else { return }
         localImportCount += 1
         publishProjectStatus()
-        let accessing = url.startAccessingSecurityScopedResource()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let image = NSImage(contentsOf: url)
-            DispatchQueue.main.async {
-                localImportCount = max(0, localImportCount - 1)
-                defer { publishProjectStatus() }
-                if accessing { url.stopAccessingSecurityScopedResource() }
-                guard let image, let index = images.firstIndex(where: { $0.id == item.id }) else { return }
-                let replacement = StitchItem(url: url, image: image)
-                withAnimation { images[index] = replacement }
-                selectedImageID = replacement.id
-            }
+        Task {
+            let batch = await Task.detached(priority: .userInitiated) { LongStitchImageBatch([url]) }.value
+            localImportCount = max(0, localImportCount - 1)
+            defer { publishProjectStatus() }
+            if let failure = batch.failureMessage { showImportError(failure); return }
+            guard let index = images.firstIndex(where: { $0.id == item.id }),
+                  let replacement = batch.items().first else { return }
+            withAnimation { images[index] = replacement }
+            selectedImageID = replacement.id
         }
     }
 
+    private func showImportError(_ message: String) {
+        exportSucceeded = false
+        exportAlertTitle = "导入提醒"
+        exportAlertMessage = message
+        showingExportAlert = true
+    }
+
     private func importPhotos() {
-        guard editingItem == nil else { return } // 弹窗时禁用快捷键
-        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false; panel.canChooseFiles = true; panel.allowedContentTypes = [.image]
-        if panel.runModal() == .OK {
-            let group = DispatchGroup()
-            for url in panel.urls {
-                group.enter()
-                loadAndAddImage(from: url) { group.leave() }
-            }
-            group.notify(queue: .main) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.fitToScreen() }
-            }
+        guard canImportDroppedImages else { return }
+        let panel = AppFilePanels.open(title: "导入长图照片", prompt: "导入照片")
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.image]
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        if !projectBridge.send(operation: .longStitch, urls: panel.urls) {
+            showImportError("正在处理其他照片，请稍后再试。")
         }
     }
 
@@ -585,7 +630,6 @@ struct LongStitchView: View {
         selectedImageID = nil
         selectedWatermarkEdge = edge
         watermarkEditorRequestID = UUID()
-        toolbarFrameInViewport = .zero
         watermarkDrag = LongStitchWatermarkDrag(edge: edge, corner: corner,
             originalMargin: settings[edge], startRect: geometry.rect, region: geometry.region,
             imageSize: geometry.imageSize,
@@ -642,7 +686,8 @@ struct LongStitchView: View {
               canvasCoordinateView.window === scrollView.window else { return }
         let current = preferences.settings
         guard current.direction == next.direction,
-              current.validatedExportShortEdge == next.validatedExportShortEdge else { return }
+              current.exportEdge == next.exportEdge,
+              current.validatedExportPixels == next.validatedExportPixels else { return }
         let aspects = images.map(\.displayAspect)
         let oldLayout = LongStitchLayout(aspects: aspects, settings: current)
         let nextLayout = LongStitchLayout(aspects: aspects, settings: next)
@@ -674,17 +719,38 @@ struct LongStitchView: View {
     private func exportFinalImage() {
         guard editingItem == nil, !images.isEmpty, !isExporting,
               !projectImportInProgress, localImportCount == 0 else { return }
-        guard AppPreferences.exportWidth(settings.exportShortEdge) != nil else {
+        guard settings.validatedExportPixels != nil else {
             exportSucceeded = false; exportAlertTitle = "导出设置有误"
-            exportAlertMessage = "短边像素需为 1 到 16384 的整数，不包含四边留白。"
+            exportAlertMessage = "\(settings.exportEdge.title)像素需为 1 到 16384 的整数，不包含四边留白。"
+            showingExportAlert = true; return
+        }
+        let layout = canvasLayout
+        if let error = layout.sizingError {
+            exportSucceeded = false; exportAlertTitle = "导出设置有误"
+            exportAlertMessage = error
             showingExportAlert = true; return
         }
         finishCanvasDrag()
+        if settings.watermarkEdges.contains(where: { settings[$0].usesWatermark }) {
+            preferences.library.reload()
+            if let error = preferences.library.loadError {
+                exportSucceeded = false; exportAlertTitle = "请检查水印文件夹"
+                exportAlertMessage = error
+                showingExportAlert = true; return
+            }
+        }
         let snapshot = settings
         let signature = projectSignature
         let safeImages = images.map(\.displayImage)
-        let projectContext = projectLibrary.captureExport(operation: .longStitch, sourceURLs: images.map(\.url))
-        let layout = canvasLayout
+        let fullSources = images.map { $0.croppedImage == nil ? $0.source : nil }
+        let sources = images.map(\.url)
+        let projectContext = projectLibrary.captureExport(operation: .longStitch, sourceURLs: sources)
+        let localWatermarks = images.flatMap { $0.watermarks.compactMap(\.sourceURL) }
+        let inputs = sources + localWatermarks + LongStitchEdge.allCases.compactMap { edge -> URL? in
+            guard snapshot[edge].isEnabled, snapshot[edge].usesWatermark,
+                  let id = snapshot[edge].watermarkID, let item = preferences.library.item(id: id) else { return nil }
+            return preferences.library.imageURL(for: item)
+        }
         var watermarks: [LongStitchEdge: NSImage] = [:]
         for edge in LongStitchEdge.allCases where snapshot[edge].isEnabled && snapshot[edge].usesWatermark && snapshot[edge].watermarkID != nil {
             guard let watermark = preferences.watermark(for: edge) else {
@@ -696,21 +762,29 @@ struct LongStitchView: View {
             watermarks[edge] = watermark
         }
         let watermarkSnapshot = watermarks
-        let savePanel = NSSavePanel()
+        let savePanel = AppFilePanels.save(title: "导出长图",
+                                            fileName: snapshot.exportPNG ? "AoiStitcher-长图.png" : "AoiStitcher-长图.jpg")
         savePanel.allowedContentTypes = [snapshot.exportPNG ? .png : .jpeg]
-        savePanel.nameFieldStringValue = snapshot.exportPNG ? "AoiStitcher_Output.png" : "AoiStitcher_Output.jpg"
-        if !lastExportDir.isEmpty { savePanel.directoryURL = URL(fileURLWithPath: lastExportDir) }
+        savePanel.directoryURL = AppPreferences.exportFolder()
+        projectBridge.beginExport()
         savePanel.begin { response in
-            guard response == .OK, let url = savePanel.url else { return }
+            guard response == .OK, let url = savePanel.url else { projectBridge.endExport(); return }
+            do { try ExportFileSafety.validate(destination: url, inputs: inputs) }
+            catch {
+                exportSucceeded = false
+                projectBridge.endExport()
+                exportAlertTitle = "请更换保存位置"
+                exportAlertMessage = error.localizedDescription
+                showingExportAlert = true
+                return
+            }
             isExporting = true
             publishProjectStatus()
-            projectBridge.beginExport()
-            lastExportDir = url.deletingLastPathComponent().path
             DispatchQueue.global(qos: .userInitiated).async {
                 let result: Result<Void, Error> = Result {
                     try autoreleasepool {
                         let image = try LongStitchRenderer.render(images: safeImages, layout: layout,
-                                                                 settings: snapshot, watermarks: watermarkSnapshot)
+                                                                 settings: snapshot, watermarks: watermarkSnapshot, sources: fullSources)
                         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
                               let data = NSBitmapImageRep(cgImage: cgImage).representation(
                                 using: snapshot.exportPNG ? .png : .jpeg,
@@ -718,7 +792,7 @@ struct LongStitchView: View {
                             throw NSError(domain: "aoipic", code: 3,
                                 userInfo: [NSLocalizedDescriptionKey: "无法编码导出图片。"])
                         }
-                        try data.write(to: url, options: .atomic)
+                        try ExportFileSafety.write(data, to: url, protecting: inputs)
                     }
                 }
                 DispatchQueue.main.async {
@@ -727,13 +801,14 @@ struct LongStitchView: View {
                     projectBridge.endExport()
                     switch result {
                     case .success:
+                        lastExportDir = url.deletingLastPathComponent().path
                         projectBridge.didExport(operation: .longStitch, signature: signature)
                         if let projectContext { projectLibrary.recordExport(projectContext, outputURL: url) }
                         exportSucceeded = true; exportAlertTitle = "导出成功"
                         exportAlertMessage = "图片已保存：\(url.lastPathComponent)"
                     case .failure(let error):
                         exportSucceeded = false; exportAlertTitle = "导出失败"
-                        exportAlertMessage = error.localizedDescription
+                        exportAlertMessage = AppUserFacingError.message(for: error, action: "导出")
                     }
                     showingExportAlert = true
                 }
@@ -777,7 +852,8 @@ struct LongStitchView: View {
         let isKeyboardEvent = [.keyDown, .keyUp, .flagsChanged].contains(event.type)
         guard isActive, editingItem == nil,
               let scrollView = hostingScrollView, let window = scrollView.window,
-              event.window === window || (isKeyboardEvent && event.window == nil && window.isKeyWindow)
+              window.isKeyWindow, window.attachedSheet == nil, !scrollView.isHiddenOrHasHiddenAncestor,
+              event.window === window || (isKeyboardEvent && event.window == nil)
         else { return event }
         // Key events do not contain a reliable mouse location. Hit-testing their
         // locationInWindow (often zero) prevented Space from arming canvas panning.
@@ -788,6 +864,15 @@ struct LongStitchView: View {
         if isKeyboardEvent, isTextInput {
             setPanKeyPressed(false)
             return event
+        }
+        if event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "q",
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           !images.isEmpty, window.firstResponder === scrollView.documentView || pointerIsInCanvas {
+            guard dragCandidateID == nil, watermarkDrag == nil else { return nil }
+            finishRightMousePan()
+            setPanKeyPressed(false)
+            fitToScreen()
+            return nil
         }
         if event.type == .keyDown, event.keyCode == 53, !isTextInput,
            watermarkDrag != nil || selectedWatermarkEdge != nil {
@@ -806,30 +891,24 @@ struct LongStitchView: View {
         if event.type == .flagsChanged, settings.panKey.keyCode == nil {
             let pressed = event.modifierFlags.contains(settings.panKey.modifierFlags)
             if !settings.keyboardPanEnabled { setPanKeyPressed(false); return event }
-            if !pressed || (pointerIsInCanvas && watermarkDrag == nil && dragCandidateID == nil && !isRightMousePanning) {
+            if !pressed || (pointerIsInCanvas && watermarkDrag == nil && dragCandidateID == nil && rightPress == nil) {
                 setPanKeyPressed(pressed)
             }
             return event
         }
-        if event.type == .keyDown, settings.keyboardPanEnabled, !isTextInput,
+        if event.type == .keyDown, settings.keyboardPanEnabled, !isTextInput, !event.modifierFlags.contains(.command),
            event.keyCode == settings.panKey.keyCode, pointerIsInCanvas || isPanKeyPressed {
             // Consume repeats as well: passing repeated Space to AppKit causes the alert sound.
-            if watermarkDrag == nil && dragCandidateID == nil && !isRightMousePanning { setPanKeyPressed(true) }
+            if watermarkDrag == nil && dragCandidateID == nil && rightPress == nil { setPanKeyPressed(true) }
             return nil
         }
         // Releasing the key stops panning immediately, but the mouse sequence
         // still belongs to us until mouse-up because its mouse-down was consumed.
         if isPanMouseSequenceActive {
             if event.type == .leftMouseDragged, isPanKeyPressed,
-               let viewportCoordinateView, let panStartPoint, let panStartOrigin {
-                let clipView = scrollView.contentView
-                let start = clipView.convert(panStartPoint, from: viewportCoordinateView)
-                let current = clipView.convert(event.locationInWindow, from: nil)
-                var bounds = clipView.bounds
-                bounds.origin = NSPoint(x: panStartOrigin.x + start.x - current.x,
-                                        y: panStartOrigin.y + start.y - current.y)
-                clipView.scroll(to: clipView.constrainBoundsRect(bounds).origin)
-                scrollView.reflectScrolledClipView(clipView)
+               let panStartPoint, let panStartOrigin {
+                LongStitchViewportNavigation.drag(from: panStartPoint, to: event.locationInWindow,
+                                                  origin: panStartOrigin, in: scrollView)
                 return nil
             }
             if event.type == .leftMouseDragged { return nil }
@@ -851,54 +930,52 @@ struct LongStitchView: View {
             return event
         }
 
-        if event.type == .rightMouseDown, settings.rightMousePanEnabled,
-           let viewportCoordinateView {
-            finishCanvasDrag()
-            finishWatermarkDrag()
+        if event.type == .rightMouseDown, !images.isEmpty,
+           let press = LongStitchRightPress(at: event.locationInWindow, origin: scrollView.contentView.bounds.origin,
+                                            input: settings.interaction) {
+            guard dragCandidateID == nil, watermarkDrag == nil, !isPanMouseSequenceActive else { return nil }
             setPanKeyPressed(false)
-            isRightMousePanning = true
             window.makeFirstResponder(scrollView.documentView)
-            rightPanStartPoint = viewportCoordinateView.convert(event.locationInWindow, from: nil)
-            rightPanStartOrigin = scrollView.contentView.bounds.origin
-            NSCursor.closedHand.set()
+            rightPress = press
             return nil
         }
-        if isRightMousePanning, let viewportCoordinateView {
-            if event.type == .rightMouseDragged,
-               let rightPanStartPoint, let rightPanStartOrigin {
-                let clip = scrollView.contentView
-                let start = clip.convert(rightPanStartPoint, from: viewportCoordinateView)
-                let current = clip.convert(viewportCoordinateView.convert(event.locationInWindow, from: nil),
-                                           from: viewportCoordinateView)
-                var bounds = clip.bounds
-                bounds.origin = CGPoint(x: rightPanStartOrigin.x + start.x - current.x,
-                                        y: rightPanStartOrigin.y + start.y - current.y)
-                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
-                scrollView.reflectScrolledClipView(clip)
+        if let press = rightPress {
+            switch event.type {
+            case .scrollWheel:
+                if let factor = rightPress?.zoom(EditorScroll(event), input: settings.interaction) {
+                    if press.dragging { NSCursor.arrow.set() }
+                    LongStitchViewportNavigation.zoom(factor, in: scrollView, atWindowPoint: event.locationInWindow)
+                }
                 return nil
-            }
-            if event.type == .rightMouseUp {
+            case .rightMouseDragged:
+                guard rightPress?.pan(to: event.locationInWindow, input: settings.interaction) == true else { return nil }
+                if !press.dragging { NSCursor.closedHand.set() }
+                LongStitchViewportNavigation.drag(from: press.start, to: event.locationInWindow,
+                                                  origin: press.origin, in: scrollView)
+                return nil
+            case .rightMouseUp:
                 finishRightMousePan()
                 return nil
+            case .leftMouseDown, .magnify:
+                return nil
+            default: break
             }
         }
 
-        let modifierZoom = event.modifierFlags.contains(settings.zoomModifier.flags)
-        // Precise scrolling is the native two-finger pan gesture. A modifier can
-        // still request zoom; ordinary mouse wheel notches zoom by default.
-        let wheelZoom = modifierZoom || (settings.wheelMode == .zoom && !event.hasPreciseScrollingDeltas)
-        if event.type == .magnify || (event.type == .scrollWheel && wheelZoom) {
-            guard dragCandidateID == nil, watermarkDrag == nil, panStartPoint == nil else { return nil }
-            let factor: CGFloat
+        if event.type == .magnify || event.type == .scrollWheel {
+            guard !images.isEmpty, watermarkDrag == nil, dragCandidateID == nil,
+                  !isPanMouseSequenceActive else { return nil }
             if event.type == .magnify {
-                factor = exp(event.magnification)
+                LongStitchViewportNavigation.zoom(EditorScroll.pinchZoom(event),
+                                                  in: scrollView, atWindowPoint: event.locationInWindow)
             } else {
-                // Bound unusually large wheel events while keeping the response proportional.
-                let unit: CGFloat = event.hasPreciseScrollingDeltas ? 0.006 : 0.06
-                let delta = max(-0.22, min(0.22, event.scrollingDeltaY * unit * settings.zoomSensitivity))
-                factor = exp(delta)
+                let scroll = EditorScroll(event)
+                if let factor = scroll.canvasZoom(settings.interaction) {
+                    LongStitchViewportNavigation.zoom(factor, in: scrollView, atWindowPoint: event.locationInWindow)
+                } else {
+                    LongStitchViewportNavigation.pan(by: scroll.stitchPanDelta(for: settings.direction), in: scrollView)
+                }
             }
-            LongStitchViewportNavigation.zoom(factor, in: scrollView, atWindowPoint: event.locationInWindow)
             return nil
         }
 
@@ -912,18 +989,24 @@ struct LongStitchView: View {
                 finishWatermarkDrag()
                 return nil
             }
-            if event.type == .scrollWheel { return nil }
+        }
+
+        // The canvas monitor runs before SwiftUI dispatches the click. Use the toolbar's
+        // live window coordinates even when it sits over a different photo after zooming.
+        if event.type == .leftMouseDown, selectedImageID != nil, draggedItemID == nil,
+           let toolbarCoordinateView, toolbarCoordinateView.window === window,
+           toolbarCoordinateView.bounds.contains(toolbarCoordinateView.convert(event.locationInWindow, from: nil)) {
+            return event
         }
 
         if event.type == .leftMouseDown, settings.keyboardPanEnabled, settings.panKey.keyCode == nil {
             setPanKeyPressed(event.modifierFlags.contains(settings.panKey.modifierFlags))
         }
-        if event.type == .leftMouseDown, isPanKeyPressed, let viewportCoordinateView {
-            let point = viewportCoordinateView.convert(event.locationInWindow, from: nil)
+        if event.type == .leftMouseDown, isPanKeyPressed, !images.isEmpty {
             let clipView = scrollView.contentView
             window.makeFirstResponder(scrollView.documentView)
             isPanMouseSequenceActive = true
-            panStartPoint = point
+            panStartPoint = event.locationInWindow
             panStartOrigin = clipView.bounds.origin
             NSCursor.closedHand.set()
             return nil
@@ -933,7 +1016,6 @@ struct LongStitchView: View {
             guard let canvasCoordinateView, let viewportCoordinateView,
                   canvasCoordinateView.window === window else { return event }
             let viewportPoint = viewportCoordinateView.convert(event.locationInWindow, from: nil)
-            if selectedImageID != nil, toolbarFrameInViewport.contains(viewportPoint) { return event }
             finishCanvasDrag()
             window.makeFirstResponder(scrollView.documentView)
             let click = canvasCoordinateView.convert(event.locationInWindow, from: nil)
@@ -974,7 +1056,6 @@ struct LongStitchView: View {
                 }
             }
             selectedImageID = nil
-            toolbarFrameInViewport = .zero
         }
 
         if event.type == .leftMouseDragged, let candidateID = dragCandidateID {
@@ -984,7 +1065,6 @@ struct LongStitchView: View {
                       let index = images.firstIndex(where: { $0.id == candidateID }) else { return nil }
                 dragInsertionIndex = index
                 draggedItemID = candidateID
-                toolbarFrameInViewport = .zero
                 startDragAutoScroll()
             }
             updateCanvasDrag(atWindowPoint: event.locationInWindow)
@@ -1102,11 +1182,8 @@ struct LongStitchView: View {
     }
 
     private func finishRightMousePan() {
-        guard isRightMousePanning else { return }
-        isRightMousePanning = false
-        rightPanStartPoint = nil
-        rightPanStartOrigin = nil
-        NSCursor.arrow.set()
+        if rightPress?.dragging == true { NSCursor.arrow.set() }
+        rightPress = nil
     }
 
     private func removeEventMonitor() {
@@ -1119,32 +1196,20 @@ struct LongStitchView: View {
         isPanMouseSequenceActive = false
     }
 
-    private var projectSignature: String {
-        ProjectCompositionSignature.longStitch(images, settings: settings)
+    private var projectSignature: String { signature(for: settings) }
+
+    private func signature(for layout: LongStitchSettings) -> String {
+        let marks = layout.watermarkEdges.compactMap { edge -> String? in
+            guard layout[edge].usesWatermark, let item = preferences.library.item(id: layout[edge].watermarkID) else { return nil }
+            return (item.fileID ?? "") + ":" + (item.revision ?? "")
+        }
+        return ProjectCompositionSignature.longStitch(images, settings: layout) + marks.joined(separator: "|")
     }
 
     private func publishProjectStatus(settings suppliedSettings: LongStitchSettings? = nil) {
         projectBridge.update(operation: .longStitch, count: images.count,
-            signature: ProjectCompositionSignature.longStitch(images, settings: suppliedSettings ?? settings),
+            signature: signature(for: suppliedSettings ?? settings),
             isBusy: projectImportInProgress || localImportCount > 0 || isExporting)
-    }
-
-    private func loadAndAddImage(from url: URL, completion: (() -> Void)? = nil) {
-        localImportCount += 1
-        publishProjectStatus()
-        let accessing = url.startAccessingSecurityScopedResource()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let nsImage = NSImage(contentsOf: url)
-            if accessing { url.stopAccessingSecurityScopedResource() }
-            DispatchQueue.main.async {
-                if let nsImage {
-                    withAnimation { images.append(StitchItem(url: url, image: nsImage)) }
-                }
-                localImportCount = max(0, localImportCount - 1)
-                publishProjectStatus()
-                completion?()
-            }
-        }
     }
 
     private func receiveFileDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -1166,32 +1231,42 @@ struct LongStitchView: View {
         publishProjectStatus()
         projectBridge.consume(id: request.id)
         let urls = request.urls
-        DispatchQueue.global(qos: .userInitiated).async {
-            // Decode every source before changing the old composition.
-            let loaded = urls.compactMap { url -> (URL, NSImage)? in
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                guard let source = CanvasImageLoader.load(url) else { return nil }
-                return (url, NSImage(cgImage: source.image,
-                    size: CGSize(width: source.image.width, height: source.image.height)))
-            }
-            DispatchQueue.main.async {
-                if loaded.count == urls.count {
-                    if request.mode == .replace { clearCanvas() }
-                    withAnimation {
-                        images.append(contentsOf: loaded.map { StitchItem(url: $0.0, image: $0.1) })
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { fitToScreen() }
-                } else {
-                    exportSucceeded = false
-                    exportAlertTitle = "导入提醒"
-                    exportAlertMessage = "有 \(urls.count - loaded.count) 张照片无法读取，此次未导入，原有长图保持不变。"
-                    showingExportAlert = true
-                }
+        Task {
+            let batch = await Task.detached(priority: .userInitiated) { LongStitchImageBatch(urls) }.value
+            defer {
                 projectImportInProgress = false
                 publishProjectStatus()
             }
+            if let failure = batch.failureMessage { showImportError(failure); return }
+            if request.mode == .replace { clearCanvas() }
+            withAnimation { images.append(contentsOf: batch.items()) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { fitToScreen() }
         }
+    }
+}
+
+struct LongStitchNavigationHint: View {
+    let input: CanvasInteractionSettings
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Text("\(input.stitchWheelHint) · \(input.gestureHint) · \(input.panHint)").fixedSize()
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("\(input.stitchWheelHint) · \(input.gestureHint)")
+                Text(input.panHint)
+            }.fixedSize()
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(input.stitchWheelHint)
+                Text("\(input.gestureHint) · \(input.panHint)")
+            }
+            .lineLimit(1).minimumScaleFactor(0.80)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(input.stitchInstructions)
+        .accessibilityIdentifier("long-stitch-navigation-hint")
+        .help([input.stitchInstructions, input.zoomDetails(in: .longStitch),
+               "左键拖动照片调整顺序。", "设置 → 操作与快捷键 → 长图拼接"]
+            .filter { !$0.isEmpty }.joined(separator: "\n"))
     }
 }
 
@@ -1199,14 +1274,6 @@ private struct LongStitchCanvasEntry: Identifiable {
     let item: StitchItem
     let isPlaceholder: Bool
     var id: UUID { item.id }
-}
-
-private struct LongStitchToolbarFramePreferenceKey: PreferenceKey {
-    static var defaultValue: CGRect = .zero
-
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
-        value = nextValue()
-    }
 }
 
 private struct LongStitchViewportReader: NSViewRepresentable {

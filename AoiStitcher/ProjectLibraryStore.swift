@@ -438,22 +438,13 @@ nonisolated private struct PendingDuplicateImport: Sendable {
 @MainActor final class ProjectLibraryStore: ObservableObject {
     /// The pre-root-config location inside Application Support. Kept only as the
     /// one-time migration source for projects created before the configurable root.
-    nonisolated static let legacyProjectsDirectory: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        return base.appendingPathComponent("aoipic/Projects", isDirectory: true)
-    }()
-
-    /// The active project root, read from user preferences so project metadata
-    /// and caches live in a backup-friendly location (default
-    /// `~/Pictures/AoiStitcher 项目/`).
-    nonisolated static func configuredProjectsDirectory(in defaults: UserDefaults = .standard) -> URL {
-        AppPreferences.projectRootURL(in: defaults)
-    }
+    nonisolated static let legacyProjectsDirectory = LibraryEnvironment.migrationParent
+        .appendingPathComponent("aoipic/Projects", isDirectory: true)
 
     @Published private(set) var projects: [ProjectSummary] = []
     @Published private(set) var currentProject: ProjectDocument?
     @Published private(set) var isImporting = false
+    @Published private(set) var isRepairing = false
     @Published var message: String?
     @Published var duplicateImportRequest: ProjectDuplicateImportPrompt?
     let thumbnailUpdates = ProjectThumbnailUpdates()
@@ -463,6 +454,7 @@ nonisolated private struct PendingDuplicateImport: Sendable {
     var boardViewZoom: CGFloat = 1
 
     let isTemporarySession: Bool
+    let previewCache: PreviewCache
     private let directory: URL
     private var editHistory: [UUID: [ProjectEditSnapshot]] = [:]
     private var documents: [UUID: ProjectDocument] = [:]
@@ -502,12 +494,13 @@ nonisolated private struct PendingDuplicateImport: Sendable {
         return !(editHistory[id]?.isEmpty ?? true)
     }
 
-    init(projectsDirectory: URL = ProjectLibraryStore.configuredProjectsDirectory(), thumbnailQueue: OperationQueue? = nil,
+    init(projectsDirectory: URL = AppPreferences.defaultProjectRoot, thumbnailQueue: OperationQueue? = nil,
          temporarySession: Bool = false) {
         isTemporarySession = temporarySession
         directory = temporarySession
             ? FileManager.default.temporaryDirectory.appendingPathComponent("aoistitcher-materials-\(UUID().uuidString)", isDirectory: true)
             : projectsDirectory
+        previewCache = PreviewCache.forProjects(directory, temporary: temporarySession)
         self.thumbnailQueue = thumbnailQueue ?? Self.makeThumbnailQueue()
         thumbnails.countLimit = 2_000
         thumbnails.totalCostLimit = 64 * 1024 * 1024
@@ -519,12 +512,6 @@ nonisolated private struct PendingDuplicateImport: Sendable {
             currentProject = document
         } else {
             refreshProjects()
-        }
-        // Only migrate from the legacy Application Support location when running
-        // against the configured production root. Tests pass a disposable
-        // directory and must never touch the user's real library.
-        if !temporarySession, projectsDirectory == Self.configuredProjectsDirectory() {
-            migrateLegacyProjectsIfNeeded()
         }
         NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
             .merge(with: NotificationCenter.default.publisher(for: NSWindow.willCloseNotification))
@@ -565,47 +552,6 @@ nonisolated private struct PendingDuplicateImport: Sendable {
             if failures > 0 { message = "有 \(failures) 个项目资料无法读取，原文件已保留在项目目录中。" }
         } catch {
             message = "读取项目列表失败：\(error.localizedDescription)"
-        }
-    }
-
-    /// One-time relocation of projects from the old Application Support location
-    /// into the configured visible root. Each project folder keeps its UUID name
-    /// so the catalog logic and existing assets are untouched. Idempotent: a
-    /// project already present in the new root is left alone.
-    private func migrateLegacyProjectsIfNeeded() {
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: Self.legacyProjectsDirectory.path) else { return }
-        guard let entries = try? fileManager.contentsOfDirectory(at: Self.legacyProjectsDirectory,
-                                                                  includingPropertiesForKeys: [.isDirectoryKey],
-                                                                  options: [.skipsHiddenFiles]) else { return }
-        var moved = 0
-        for entry in entries {
-            guard UUID(uuidString: entry.lastPathComponent) != nil,
-                  (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
-            // Only move folders that actually contain a project document.
-            let metadata = entry.appendingPathComponent("project.json")
-            guard fileManager.fileExists(atPath: metadata.path) else { continue }
-            let destination = directory.appendingPathComponent(entry.lastPathComponent, isDirectory: true)
-            if fileManager.fileExists(atPath: destination.path) { continue }
-            do {
-                try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-                try fileManager.moveItem(at: entry, to: destination)
-                moved += 1
-            } catch {
-                message = "迁移项目「\(entry.lastPathComponent)」失败：\(error.localizedDescription) 原项目仍保留在 \(Self.legacyProjectsDirectory.path)。"
-            }
-        }
-        if moved > 0 {
-            refreshProjects()
-            message = "已将 \(moved) 个项目迁移到新的存储位置：\(directory.path)"
-        }
-        // Remove the now-empty legacy directory so future launches skip the scan.
-        if moved > 0,
-           let remaining = try? fileManager.contentsOfDirectory(at: Self.legacyProjectsDirectory,
-                                                                 includingPropertiesForKeys: nil,
-                                                                 options: [.skipsHiddenFiles]),
-           remaining.isEmpty {
-            try? fileManager.removeItem(at: Self.legacyProjectsDirectory)
         }
     }
 
@@ -676,7 +622,7 @@ nonisolated private struct PendingDuplicateImport: Sendable {
     func sourceDirectoriesForProject(id: UUID) throws -> [URL] {
         let document = try readDocument(id: id)
         let manager = FileManager.default
-        let protected = [directory, Self.legacyProjectsDirectory].map {
+        let protected = [directory, Self.legacyProjectsDirectory, previewCache.root].map {
             $0.standardizedFileURL.resolvingSymlinksInPath()
         }
         func sourceURL(_ path: String) -> URL? {
@@ -777,66 +723,112 @@ nonisolated private struct PendingDuplicateImport: Sendable {
         }
         documents.removeValue(forKey: id)
         projects.removeAll { $0.id == id }
+        let cache = previewCache
+        Task.detached(priority: .utility) { cache.discardDeletedProject(id) }
     }
 
-    /// Re-links reference assets whose source file is missing by searching the
-    /// chosen folder (including subfolders) for files with the same name.
-    /// Returns the number of photos re-linked.
+    /// Do the recursive scan outside the main actor. A missing source must never
+    /// silently borrow a different photo just because both cameras use the same name.
     @discardableResult
-    func repairProject(id: UUID, locatingIn folder: URL) -> Int {
-        var document: ProjectDocument
-        do { document = try readDocument(id: id) } catch {
-            message = "读取项目失败，无法修复：\(error.localizedDescription)"
-            return 0
-        }
-        let manager = FileManager.default
-        var nameIndex: [String: URL] = [:]
-        if let enumerator = manager.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey],
-                                               options: [.skipsHiddenFiles]) {
-            for case let url as URL in enumerator {
-                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                let key = url.lastPathComponent.lowercased()
-                if nameIndex[key] == nil { nameIndex[key] = url }
-            }
-        }
-        var repaired = 0
-        for index in document.assets.indices {
-            let asset = document.assets[index]
-            guard asset.isReference, let sourcePath = asset.sourcePath,
-                  !manager.fileExists(atPath: sourcePath) else { continue }
-            let originalName = (sourcePath as NSString).lastPathComponent
-            if let found = nameIndex[originalName.lowercased()] {
-                document.assets[index].sourcePath = found.path
-                document.assets[index].sourceFileSize = Self.fileSize(of: found)
+    func repairProject(id: UUID, locatingIn folder: URL) async -> Int {
+        guard !isRepairing, !isImporting, duplicateImportRequest == nil else { return 0 }
+        isRepairing = true
+        defer { isRepairing = false }
+        do {
+            let original = try readDocument(id: id)
+            let excluded = [directory, Self.legacyProjectsDirectory, previewCache.root]
+            let result = await Task.detached(priority: .userInitiated) {
+                let scoped = folder.startAccessingSecurityScopedResource()
+                defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+                return Self.findReplacements(in: original, under: folder, excluding: excluded)
+            }.value
+            guard !Task.isCancelled, projects.contains(where: { $0.id == id }) else { return 0 }
+            var document = try readDocument(id: id)
+            var repaired = 0
+            for index in document.assets.indices {
+                let asset = document.assets[index]
+                guard !asset.isRemoved, asset.isReference, let old = asset.sourcePath,
+                      let target = result[old], !FileManager.default.fileExists(atPath: old),
+                      let bytes = Self.fileSize(of: target),
+                      asset.sourceFileSize == nil || asset.sourceFileSize == bytes else { continue }
+                document.assets[index].sourcePath = Self.canonicalPath(target)
+                document.assets[index].sourceFileSize = bytes
                 document.assets[index].contentRevision = UUID()
                 repaired += 1
             }
-        }
-        guard repaired > 0 else {
-            message = "在所选文件夹里没有找到缺失的照片，请确认它们现在所在的位置。"
-            return 0
-        }
-        let repairedDirectory = Self.canonicalPath(folder)
-        if !document.sourceDirectoryPaths.contains(repairedDirectory) {
-            document.sourceDirectoryPaths.append(repairedDirectory)
-        }
-        document.modifiedAt = Date()
-        do {
-            try saveDocument(document)
-            if currentProject?.id == id { currentProject = document }
+            if repaired > 0 {
+                let repairedDirectory = Self.canonicalPath(folder)
+                if !document.sourceDirectoryPaths.contains(repairedDirectory) {
+                    document.sourceDirectoryPaths.append(repairedDirectory)
+                }
+                document.modifiedAt = Date()
+                try saveDocument(document)
+                if currentProject?.id == id { currentProject = document }
+                failedThumbnails.removeAll()
+                thumbnailUpdates.invalidate()
+            }
             updateSummary(document)
-            message = "已重新连接 \(repaired) 张照片的源文件。"
+            let missing = projects.first { $0.id == id }?.missingCount ?? 0
+            if repaired > 0, !flushPendingSaves() { return 0 }
+            message = missing == 0
+                ? (repaired == 0 ? "所有原图都可以正常访问。" : "已重新连接 \(repaired) 张照片。")
+                : "已重新连接 \(repaired) 张，还有 \(missing) 张缺图。未找到、同名无法区分或大小不符的文件已跳过。请选择更具体的文件夹，或重新导入并确认替换。"
+            return repaired
         } catch {
-            message = "保存修复结果失败：\(error.localizedDescription)"
+            message = AppUserFacingError.message(for: error, action: "修复项目")
             return 0
         }
-        return repaired
+    }
+
+    nonisolated private static func findReplacements(in document: ProjectDocument, under folder: URL,
+                                                      excluding protected: [URL]) -> [String: URL] {
+        let references = document.activeAssets.filter { $0.isReference && $0.sourcePath != nil }
+        let paths = Set(references.compactMap(\.sourcePath))
+        let live = Set(paths.filter { FileManager.default.fileExists(atPath: $0) })
+        let missing = paths.subtracting(live)
+        guard !missing.isEmpty else { return [:] }
+        let names = Set(missing.map { ($0 as NSString).lastPathComponent.lowercased() })
+        let candidates = scanImages([folder], excluding: protected).imageURLs.filter {
+            names.contains($0.lastPathComponent.lowercased()) && !live.contains(canonicalPath($0))
+        }
+        let byName = Dictionary(grouping: candidates, by: { $0.lastPathComponent.lowercased() })
+        let sizes = Dictionary(grouping: references, by: { $0.sourcePath ?? "" })
+        var claims: [URL: [(path: String, score: Int)]] = [:]
+        for path in missing {
+            let original = URL(fileURLWithPath: path)
+            let name = original.lastPathComponent.lowercased()
+            let knownSizes = Set(sizes[path, default: []].compactMap(\.sourceFileSize))
+            guard knownSizes.count <= 1 else { continue }
+            var bestScore = -1
+            var best: URL?
+            for url in byName[name, default: []] {
+                guard let bytes = fileSize(of: url), knownSizes.isEmpty || knownSizes.contains(bytes) else { continue }
+                // Prefer the longest unchanged path suffix across a moved directory tree.
+                let score = zip(original.pathComponents.reversed(), url.pathComponents.reversed())
+                    .prefix { $0 == $1 }.count
+                if score > bestScore {
+                    bestScore = score
+                    best = url
+                } else if score == bestScore {
+                    best = nil
+                }
+            }
+            if let best { claims[best, default: []].append((path, bestScore)) }
+        }
+        var result: [String: URL] = [:]
+        for (url, matches) in claims {
+            guard let first = matches.max(by: { $0.score < $1.score }),
+                  matches.filter({ $0.score == first.score }).count == 1,
+                  readThumbnail(url, maximum: 64) != nil else { continue }
+            result[first.path] = url
+        }
+        return result
     }
 
     /// Synchronous cover thumbnail lookup for the home grid. Returns a cached
     /// preview only; misses are filled by `requestCoverThumbnail`.
     func cachedCoverThumbnail(projectID: UUID, asset: ProjectSummaryCoverAsset) -> NSImage? {
-        thumbnails.object(forKey: coverCacheKey(projectID: projectID, assetID: asset.id) as NSString)
+        thumbnails.object(forKey: coverCacheKey(projectID: projectID, asset: asset) as NSString)
     }
 
     /// Loads a cover thumbnail off the main thread, independent of the currently
@@ -853,21 +845,22 @@ nonisolated private struct PendingDuplicateImport: Sendable {
                 .appendingPathComponent(asset.fileName)
         }
         guard FileManager.default.fileExists(atPath: sourceURL.path) else { return nil }
-        let cacheDirectory = projectDir.appendingPathComponent(".thumbnails/v2", isDirectory: true)
+        let cache = previewCache
+        let cacheDirectory = cache.folder(for: projectID)
         let contentRevision = asset.contentRevision
         let result = await Task.detached(priority: .utility) {
             ProjectThumbnailDiskCache.load(sourceURL: sourceURL, cacheDirectory: cacheDirectory,
                                            assetID: asset.id, contentRevision: contentRevision,
-                                           maximumPixelSize: 256)
+                                           maximumPixelSize: 256, cache: cache)
         }.value
         guard let cgImage = result?.image else { return nil }
         let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        thumbnails.setObject(image, forKey: coverCacheKey(projectID: projectID, assetID: asset.id) as NSString)
+        thumbnails.setObject(image, forKey: coverCacheKey(projectID: projectID, asset: asset) as NSString)
         return image
     }
 
-    private func coverCacheKey(projectID: UUID, assetID: UUID) -> String {
-        "cover/\(projectID.uuidString)/\(assetID.uuidString)"
+    private func coverCacheKey(projectID: UUID, asset: ProjectSummaryCoverAsset) -> String {
+        "cover/\(projectID.uuidString)/\(asset.id.uuidString)/\(asset.contentRevision?.uuidString ?? "")"
     }
 
     @discardableResult
@@ -885,12 +878,11 @@ nonisolated private struct PendingDuplicateImport: Sendable {
 
     func importPanel() {
         guard currentProject != nil else { return }
-        let panel = NSOpenPanel()
+        let panel = AppFilePanels.open(title: "导入项目素材", prompt: "导入素材")
         panel.allowedContentTypes = [.image]
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
-        panel.prompt = "导入素材"
         panel.message = isTemporarySession
             ? "选择图片或文件夹（包含子文件夹）。照片保留原位置，本次素材与分组仅在当前拼图会话中保留。"
             : "选择图片或文件夹（包含子文件夹）。项目只记录照片位置，不复制原图；移动原文件后可用「修复项目」重新连接。"
@@ -950,7 +942,7 @@ nonisolated private struct PendingDuplicateImport: Sendable {
         guard !isImporting, pendingDuplicateImport == nil, !importQueue.isEmpty else { return }
         let request = importQueue.removeFirst()
         let projectID = request.projectID
-        let protectedDirectories = [directory, Self.legacyProjectsDirectory]
+        let protectedDirectories = [directory, Self.legacyProjectsDirectory, previewCache.root]
         isImporting = true
         // Resolve duplicates before changing the project's source references.
         Task { [self] in
@@ -987,7 +979,7 @@ nonisolated private struct PendingDuplicateImport: Sendable {
                                duplicateResolution: ProjectDuplicateResolution?,
                                duplicateDecisions: [String: ProjectDuplicateResolution]?) {
         let projectID = request.projectID
-        let protectedDirectories = [directory, Self.legacyProjectsDirectory]
+        let protectedDirectories = [directory, Self.legacyProjectsDirectory, previewCache.root]
         let existingAssets = (try? readDocument(id: projectID).assets) ?? []
         Task { [self] in
             let result = await Task.detached(priority: .userInitiated) {
@@ -1153,13 +1145,13 @@ nonisolated private struct PendingDuplicateImport: Sendable {
         guard !failedThumbnails.contains(key) else { return cached?.image }
         let requestID = UUID()
         let url = assetURL(asset)
-        let cacheDirectory = assetDirectory(projectID: projectID).deletingLastPathComponent()
-            .appendingPathComponent(".thumbnails/v2", isDirectory: true)
+        let cache = previewCache
+        let cacheDirectory = cache.folder(for: projectID)
         let operation = BlockOperation { [weak self] in
             let image = autoreleasepool {
                 ProjectThumbnailDiskCache.load(sourceURL: url, cacheDirectory: cacheDirectory,
                                                assetID: asset.id, contentRevision: asset.contentRevision,
-                                               resolution: resolution)?.image
+                                               resolution: resolution, cache: cache)?.image
             }
             Task { @MainActor [weak self] in
                 // Cancel may race with a queue starting a request. An obsolete
@@ -1238,8 +1230,10 @@ nonisolated private struct PendingDuplicateImport: Sendable {
     }
 
     @discardableResult
-    func createGroup(_ ids: Set<UUID>) -> UUID? {
+    func createGroup(_ ids: Set<UUID>, at insertionIndex: Int? = nil) -> UUID? {
         guard let document = currentProject else { return nil }
+        let slot = insertionIndex ?? document.groups.count
+        guard (0...document.groups.count).contains(slot) else { return nil }
         let chosen = document.orderedActiveAssets.filter { ids.contains($0.id) }
         guard !chosen.isEmpty else { return nil }
         let groupID = UUID()
@@ -1247,7 +1241,9 @@ nonisolated private struct PendingDuplicateImport: Sendable {
         let membership = Set(memberIDs)
         editDocument { document in
             for index in document.groups.indices { document.groups[index].assetIDs.removeAll { membership.contains($0) } }
-            document.groups.append(ProjectPhotoGroup(id: groupID, assetIDs: memberIDs))
+            // Slots refer to the rows at mouse-up. synchronizeGroups removes any
+            // emptied source rows after insertion, all within the same undo step.
+            document.groups.insert(ProjectPhotoGroup(id: groupID, assetIDs: memberIDs), at: slot)
         }
         return currentProject?.groups.contains(where: { $0.id == groupID }) == true ? groupID : nil
     }
@@ -1581,7 +1577,7 @@ nonisolated private struct PendingDuplicateImport: Sendable {
         }
     }
 
-    nonisolated fileprivate static func validate(_ document: ProjectDocument, expectedID: UUID) throws {
+    nonisolated static func validate(_ document: ProjectDocument, expectedID: UUID) throws {
         let assetIDs = Set(document.assets.map(\.id))
         let groupedIDs = document.groups.flatMap(\.assetIDs)
         guard document.id == expectedID,

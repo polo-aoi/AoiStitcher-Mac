@@ -30,6 +30,14 @@ import UniformTypeIdentifiers
         state.aspectRatio = .portrait3x4
         let portraitSize = try GridCollageRenderer.outputSize(for: state, width: 300)
         check(portraitSize == CGSize(width: 300, height: 400), "Export dimensions follow the chosen aspect ratio")
+        let portraitShort = try GridCollageRenderer.outputSize(for: state, pixels: 1000, edge: .short)
+        let portraitLong = try GridCollageRenderer.outputSize(for: state, pixels: 1000, edge: .long)
+        check(portraitShort == CGSize(width: 1000, height: 1333), "Portrait short edge determines output width")
+        check(portraitLong == CGSize(width: 750, height: 1000), "Portrait long edge determines output height")
+        state.aspectRatio = .portrait1x2
+        let longEdgeImage = try GridCollageRenderer.makeImage(state: state, pixels: 1001, edge: .long)
+        check(longEdgeImage.width == 501 && longEdgeImage.height == 1001,
+              "Portrait long-edge rendering keeps the requested height after rounding")
         do {
             _ = try GridCollageRenderer.outputSize(for: state, width: 199)
             fatalError("Invalid export width was accepted")
@@ -183,8 +191,13 @@ import UniformTypeIdentifiers
         check(isRed(pixel(background, x: 100, y: 20)), "Background export reloads full URL instead of cached preview")
 
         state = oneSlot(image: red)
-        state.style.backgroundColor = CollageColor(red: 0, green: 0, blue: 0, alpha: 0)
+        state.style.setPaper(color: .white, image: green, url: sourceURL)
+        state.style.setPaper(color: CollageColor(red: 0, green: 1, blue: 0))
         state.style.padding = 100
+        let solid = try GridCollageRenderer.makeImage(state: state, width: 200)
+        check(isGreen(pixel(solid, x: 5, y: 100)) && isRed(pixel(solid, x: 100, y: 100)),
+              "Instant color replaces the previous library original and leaves the photo intact")
+        state.style.setPaper(color: .clear)
         let pngURL = directory.appendingPathComponent("collage.png")
         let jpgURL = directory.appendingPathComponent("collage.jpg")
         try GridCollageRenderer.export(state: state, width: 200, format: .png, to: pngURL)
@@ -235,6 +248,33 @@ import UniformTypeIdentifiers
             fatalError("Missing background silently used the cached background")
         } catch GridCollageExportError.cannotReadSource(let name) {
             check(name == missingSource.lastPathComponent, "Missing original background fails explicitly")
+        }
+        let changedURL = directory.appendingPathComponent("changed.png")
+        try writeFixture(red, to: changedURL, type: .png)
+        let beforeChange = SourceFileRevision(changedURL)!
+        var changedPhoto = oneSlot(image: red)
+        changedPhoto.slots["photo"]?.imageURL = changedURL
+        changedPhoto.slots["photo"]?.sourceRevision = beforeChange
+        var changedPaper = oneSlot(image: red)
+        changedPaper.style.backgroundImage = red
+        changedPaper.style.backgroundImageURL = changedURL
+        changedPaper.style.backgroundRevision = beforeChange
+        try writeFixture(blue, to: changedURL, type: .png)
+        let changedOutput = directory.appendingPathComponent("must-not-be-published.png")
+        for composition in [changedPhoto, changedPaper] {
+            do {
+                try GridCollageRenderer.export(state: composition, width: 300, format: .png, to: changedOutput)
+                check(false, "Changed source must not silently substitute other pixels in the export")
+            } catch ExportFileError.changedSource(let name) {
+                check(name == changedURL.lastPathComponent && !FileManager.default.fileExists(atPath: changedOutput.path),
+                      "A replaced original or background blocks export without publishing a partial file")
+            }
+            do {
+                try GridCollageRenderer.export(state: composition, width: 300, format: .png, to: changedURL)
+                check(false, "Grid export must never replace its current source")
+            } catch ExportFileError.protectedSource(let name) {
+                check(name == changedURL.lastPathComponent, "A grid source conflict explains which file is protected")
+            }
         }
         let survivingSource = try Data(contentsOf: sourceURL)
         check(survivingSource == originalSourceBytes, "Rendering and failures preserve original input files byte-for-byte")

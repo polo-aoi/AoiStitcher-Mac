@@ -67,7 +67,7 @@ struct LongStitchViewport<Content: View>: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let view = NSScrollView()
-        view.contentView = LongStitchCenteredClipView()
+        view.contentView = LongStitchClipView()
         view.drawsBackground = false
         view.borderType = .noBorder
         view.allowsMagnification = true
@@ -124,21 +124,47 @@ final class LongStitchDocumentView: NSView {
     override var acceptsFirstResponder: Bool { true }
 }
 
-/// Center a small document without changing its dimensions as magnification changes.
-private final class LongStitchCenteredClipView: NSClipView {
+/// Allow drags at fit and when only one axis exceeds the viewport. Keep at
+/// least part of the actual page visible so a long drag cannot lose it.
+final class LongStitchClipView: NSClipView {
     override var isFlipped: Bool { true }
 
     override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
         var result = super.constrainBoundsRect(proposedBounds)
-        guard let documentView else { return result }
-        let document = documentView.frame
-        if document.width < result.width { result.origin.x = document.midX - result.width / 2 }
-        if document.height < result.height { result.origin.y = document.midY - result.height / 2 }
+        guard let frame = documentView?.frame, !frame.isEmpty, !result.isEmpty else { return result }
+        func limited(_ origin: CGFloat, start: CGFloat, length: CGFloat, visible: CGFloat) -> CGFloat {
+            let overlap = min(length / 2, visible * 0.35)
+            return min(start + length - overlap, max(start + overlap - visible, origin))
+        }
+        result.origin.x = limited(proposedBounds.minX, start: frame.minX, length: frame.width, visible: result.width)
+        result.origin.y = limited(proposedBounds.minY, start: frame.minY, length: frame.height, visible: result.height)
         return result
     }
 }
 
 enum LongStitchViewportNavigation {
+    private static func move(to origin: CGPoint, in scrollView: NSScrollView) {
+        let clip = scrollView.contentView
+        let proposed = NSRect(origin: origin, size: clip.bounds.size)
+        clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+        scrollView.reflectScrolledClipView(clip)
+    }
+
+    static func drag(from start: CGPoint, to end: CGPoint, origin: CGPoint, in scrollView: NSScrollView) {
+        let clip = scrollView.contentView
+        let a = clip.convert(start, from: nil)
+        let b = clip.convert(end, from: nil)
+        move(to: CGPoint(x: origin.x + a.x - b.x, y: origin.y + a.y - b.y), in: scrollView)
+    }
+
+    static func pan(by delta: CGPoint, in scrollView: NSScrollView) {
+        let clip = scrollView.contentView
+        let scale = scrollView.magnification
+        guard scale > 0 else { return }
+        move(to: CGPoint(x: clip.bounds.minX - delta.x / scale,
+                         y: clip.bounds.minY - delta.y / scale), in: scrollView)
+    }
+
     /// Keep an exact document point at the same fractional position in the viewport.
     static func setScale(_ scale: CGFloat, in scrollView: NSScrollView,
                          anchor: CGPoint, viewportFraction: CGPoint = CGPoint(x: 0.5, y: 0.5)) {
@@ -148,11 +174,8 @@ enum LongStitchViewportNavigation {
         scrollView.layoutSubtreeIfNeeded()
         let clip = scrollView.contentView
         let point = document.convert(anchor, to: clip)
-        var bounds = clip.bounds
-        bounds.origin = CGPoint(x: point.x - bounds.width * viewportFraction.x,
-                                y: point.y - bounds.height * viewportFraction.y)
-        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
-        scrollView.reflectScrolledClipView(clip)
+        move(to: CGPoint(x: point.x - clip.bounds.width * viewportFraction.x,
+                         y: point.y - clip.bounds.height * viewportFraction.y), in: scrollView)
     }
 
     static func zoom(_ factor: CGFloat, in scrollView: NSScrollView, atWindowPoint point: CGPoint) {

@@ -165,6 +165,55 @@ import UniformTypeIdentifiers
         try FileManager.default.copyItem(at: landscapeOriginal, to: originals.appendingPathComponent(detailAsset.fileName))
         try JSONEncoder().encode(project).write(to: projectDirectory.appendingPathComponent("project.json"))
 
+        // Use a tiny budget so two single-block files exercise real eviction.
+        let fm = FileManager.default
+        let beforeEviction = try Data(contentsOf: original)
+        let managed = PreviewCache(root: root.appendingPathComponent("Bounded"), projects: projects, limit: 8192)
+        let folder = managed.folder(for: project.id)
+        func slot(_ id: UUID, _ key: String) -> URL {
+            folder.appendingPathComponent(id.uuidString + "-" + String(repeating: key, count: 32) + "-192.png")
+        }
+        let older = slot(asset.id, "a")
+        let keep = slot(smallAsset.id, "b")
+        let newer = slot(asset.id, "c")
+        let block = Data(repeating: 1, count: 4096)
+        managed.write(block, to: older)
+        try fm.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: older.path)
+        managed.write(block, to: keep)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: keep.path)
+        managed.markUsed(keep)
+        let touched = try keep.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        try check(touched.timeIntervalSinceNow > -60, "Disk hits refresh the eviction order")
+        managed.write(block, to: newer)
+        try check(!fm.fileExists(atPath: older.path) && fm.fileExists(atPath: keep.path) && fm.fileExists(atPath: newer.path),
+                  "A bounded preview write evicts the oldest rebuildable preview")
+        let keptSource = originals.appendingPathComponent(smallAsset.fileName)
+        let offline = root.appendingPathComponent("disconnected")
+        try fm.moveItem(at: keptSource, to: offline)
+        let extra = folder.appendingPathComponent("notes.txt")
+        try block.write(to: extra)
+        let alias = slot(asset.id, "d")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: original)
+        let hard = slot(asset.id, "e")
+        try fm.linkItem(at: original, to: hard)
+        let cleared = try managed.inspect(clear: true)
+        try check(cleared.retained && cleared.removed > 0 && fm.fileExists(atPath: keep.path) && !fm.fileExists(atPath: newer.path),
+                  "Only previews with readable originals are cleared")
+        try check([extra, alias, hard, original].allSatisfy { fm.fileExists(atPath: $0.path) },
+                  "Cleanup never removes unrelated files, symlinks or hard links")
+        let memory = PreviewCache(root: managed.root, projects: projects, limit: 0)
+        try memory.enforceLimit()
+        try check(fm.fileExists(atPath: keep.path), "Zero budget still protects offline photos")
+        try fm.moveItem(at: offline, to: keptSource)
+        try memory.enforceLimit()
+        try check(!fm.fileExists(atPath: keep.path), "Zero budget releases rebuildable files after reconnection")
+        let memoryPreview = ProjectThumbnailDiskCache.load(sourceURL: original, cacheDirectory: folder, assetID: asset.id,
+                                                            contentRevision: nil, cache: memory)
+        let afterMemory = try memory.inspect()
+        try check(memoryPreview?.source == .original && afterMemory.bytes == 0, "Memory-only decodes without writing")
+        let retainedBytes = try Data(contentsOf: original)
+        try check(retainedBytes == beforeEviction, "Eviction and clearing do not alter original bytes")
+
         let controlledQueue = OperationQueue()
         controlledQueue.isSuspended = true
         defer { controlledQueue.isSuspended = false }
@@ -201,14 +250,14 @@ import UniformTypeIdentifiers
         _ = try await waitForPreview(in: queuedLibrary, asset: asset)
         // Remove the preceding test's disposable cache so cache-only reads below
         // can prove that they never queue work themselves.
-        try FileManager.default.removeItem(at: projectDirectory.appendingPathComponent(".thumbnails"))
+        try FileManager.default.removeItem(at: queuedLibrary.previewCache.folder(for: project.id))
 
         let library = ProjectLibraryStore(projectsDirectory: projects)
         library.openProject(id: project.id)
         try check(library.cachedThumbnail(for: asset, maximumPixelSize: 480) == nil,
                   "A cache-only read reports a miss without starting a preview")
         try await Task.sleep(for: .milliseconds(60))
-        try check(!FileManager.default.fileExists(atPath: projectDirectory.appendingPathComponent(".thumbnails").path),
+        try check(!FileManager.default.fileExists(atPath: queuedLibrary.previewCache.folder(for: project.id).path),
                   "Scrolling can inspect the memory cache without queuing disk reads or decodes")
         let memoryImage = try await waitForPreview(in: library, asset: asset)
         try check(memoryImage.size.width == 192 && memoryImage.size.height == 96,

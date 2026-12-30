@@ -6,12 +6,16 @@ struct CropEditorView: View {
     let item: StitchItem
     let onSave: (StitchItem) -> Void
     let onCancel: () -> Void
+    private let watermarkPreferences: LongStitchPreferences
     @StateObject private var store: CropStore
-    @AppStorage("colorSchemeStyle") private var theme = 1
+    @State private var showingWatermarkLibrary = false
+    @AppStorage("colorSchemeStyle") private var theme = AppPreferences.defaultTheme
     @AppStorage("lastLocalWatermarkDir") private var lastWatermarkDir = ""
 
-    init(item: StitchItem, onSave: @escaping (StitchItem) -> Void, onCancel: @escaping () -> Void) {
+    init(item: StitchItem, watermarkPreferences: LongStitchPreferences? = nil,
+         onSave: @escaping (StitchItem) -> Void, onCancel: @escaping () -> Void) {
         self.item = item; self.onSave = onSave; self.onCancel = onCancel
+        self.watermarkPreferences = watermarkPreferences ?? .shared
         _store = StateObject(wrappedValue: CropStore(item: item))
     }
 
@@ -23,14 +27,16 @@ struct CropEditorView: View {
                 Button { store.redo() } label: { Image(systemName: "arrow.uturn.forward") }
                     .disabled(store.redoCount == 0).help("重做（⇧⌘Z）").accessibilityLabel("重做")
                 Divider().frame(height: 18)
-                Picker("工具", selection: $store.tool) {
-                    ForEach(CropTool.allCases) { tool in Label(tool.rawValue, systemImage: tool.symbol).tag(tool) }
-                }.pickerStyle(.segmented).frame(width: 270).labelsHidden()
+                AppSegmentedPicker("工具", selection: $store.tool,
+                                   options: CropTool.allCases.map { AppSegment($0.rawValue, value: $0, systemImage: $0.symbol) })
+                    .frame(width: 270)
                 Spacer()
-                Button("取消", action: onCancel).keyboardShortcut(.escape)
+                Button(showingWatermarkLibrary ? "返回编辑" : "取消") {
+                    if showingWatermarkLibrary { showingWatermarkLibrary = false } else { onCancel() }
+                }.keyboardShortcut(.escape)
                 Button { save() } label: {
                     HStack(spacing: 6) { if store.isSaving { ProgressView().controlSize(.small) }; Text("应用裁剪") }
-                }.buttonStyle(.borderedProminent).keyboardShortcut(.return).disabled(store.isSaving)
+                }.buttonStyle(.appPrimary).keyboardShortcut(.return).disabled(store.isSaving || showingWatermarkLibrary)
             }
             Divider()
             toolBar
@@ -39,19 +45,34 @@ struct CropEditorView: View {
                 HStack(spacing: 0) {
                     CropCanvas(store: store)
                     Divider()
-                    inspector.frame(width: 220)
+                    if showingWatermarkLibrary {
+                        LongStitchWatermarkLibraryPage(preferences: watermarkPreferences, target: nil, forPhoto: true,
+                            onBack: { showingWatermarkLibrary = false },
+                            onSelected: { id in
+                                let library = watermarkPreferences.library
+                                guard let image = library.image(for: id), let item = library.item(id: id) else { return }
+                                store.addWatermark(image, sourceURL: library.imageURL(for: item))
+                                showingWatermarkLibrary = false
+                            })
+                            .frame(width: EditorStyle.sidebarWidth)
+                    } else {
+                        inspector.frame(width: 220)
+                    }
                 }
                 if let message = store.message {
                     Text(message).padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 8))
                         .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
             }
             .frame(minWidth: 920, minHeight: 570)
         }
         .frame(width: 1060, height: 720)
+        .onChange(of: store.tool) { _, tool in
+            if tool != .watermark { showingWatermarkLibrary = false }
+        }
         .disabled(store.isSaving)
-        .preferredColorScheme(theme == 2 ? .dark : .light)
+        .preferredColorScheme(AppPalette.preferredScheme(theme))
     }
 
     private var toolBar: some View {
@@ -65,20 +86,25 @@ struct CropEditorView: View {
                     .help("交换裁剪框横竖比例").accessibilityLabel("交换裁剪框横竖比例")
                 Divider().frame(height: 20)
                 Label("拉直", systemImage: "level")
-                Slider(value: Binding(get: { store.state.straighten }, set: { store.setStraighten($0) }), in: -45...45,
+                AppSlider(value: Binding(get: { store.state.straighten }, set: { store.setStraighten($0) }), in: -45...45,
                        onEditingChanged: continuousEdit)
+                    .accessibilityLabel("拉直")
                     .frame(width: 130)
                 Text("\(Int(store.state.straighten.rounded()))°").font(.callout.monospacedDigit()).frame(width: 38)
                 Button { store.rotateQuarter() } label: { Image(systemName: "rotate.right") }
                     .help("顺时针旋转 90°").accessibilityLabel("顺时针旋转 90 度")
             } else if store.tool == .straighten {
                 Label("拉直", systemImage: "level")
-                Slider(value: Binding(get: { store.state.straighten }, set: { store.setStraighten($0) }), in: -45...45,
+                AppSlider(value: Binding(get: { store.state.straighten }, set: { store.setStraighten($0) }), in: -45...45,
                        onEditingChanged: continuousEdit)
+                    .accessibilityLabel("拉直")
                     .frame(width: 180)
                 Text("\(String(format: "%.1f", store.state.straighten))°").font(.callout.monospacedDigit()).frame(width: 54)
             } else {
-                Button(action: addWatermark) { Label("添加水印", systemImage: "photo.badge.plus") }
+                Button(action: openWatermarkLibrary) {
+                    Label("水印素材库", systemImage: "square.stack.3d.up")
+                }
+                Button(action: addWatermark) { Label("导入并添加…", systemImage: "photo.badge.plus") }
                 if store.selectedWatermark != nil {
                     Button { store.deleteWatermark() } label: { Label("删除水印", systemImage: "trash") }
                         .buttonStyle(.borderless)
@@ -92,7 +118,7 @@ struct CropEditorView: View {
                 .help("重置裁剪").accessibilityLabel("重置裁剪")
         }.padding(.horizontal, 16).padding(.vertical, 8)
             .buttonStyle(.borderless)
-            .background(Color(NSColor.windowBackgroundColor))
+            .background(AppPalette.background)
     }
 
     private var inspector: some View {
@@ -111,12 +137,13 @@ struct CropEditorView: View {
                     HStack {
                         Text("拉直")
                         TextField("角度", value: Binding(get: { Double(store.state.straighten) }, set: { store.setStraighten(CGFloat($0)) }),
-                                  format: .number.precision(.fractionLength(0...1))).textFieldStyle(.roundedBorder)
+                                  format: .number.precision(.fractionLength(0...1))).textFieldStyle(.appRoundedBorder)
                         Text("°")
                     }
                     HStack { Text("缩放"); Spacer(); Text("\(Int(store.state.imageScale * 100))%").monospacedDigit() }
-                    Slider(value: Binding(get: { store.state.imageScale }, set: { store.setImageScale($0) }),
+                    AppSlider(value: Binding(get: { store.state.imageScale }, set: { store.setImageScale($0) }),
                            in: store.minimumImageScale...max(8, store.state.imageScale), onEditingChanged: continuousEdit)
+                        .accessibilityLabel("照片缩放")
                     HStack {
                         Button { store.rotateQuarter() } label: { Image(systemName: "rotate.right") }
                             .help("旋转 90°").accessibilityLabel("旋转 90 度")
@@ -126,7 +153,10 @@ struct CropEditorView: View {
                 }
                 Divider()
                 EditorSection("水印") {
-                    Button(action: addWatermark) { Label("添加水印", systemImage: "photo.badge.plus") }
+                    Button(action: openWatermarkLibrary) {
+                        Label("水印素材库", systemImage: "square.stack.3d.up")
+                    }
+                    Button(action: addWatermark) { Label("导入并添加…", systemImage: "photo.badge.plus") }
                     ForEach(Array(store.state.watermarks.enumerated()), id: \.element.id) { index, watermark in
                         Button {
                             store.selectedWatermarkID = watermark.id; store.tool = .watermark
@@ -135,20 +165,22 @@ struct CropEditorView: View {
                                 Image(nsImage: watermark.image).resizable().scaledToFit().frame(width: 28, height: 28)
                                 Text("水印 \(index + 1)")
                                 Spacer()
-                            }.padding(6).background(store.selectedWatermarkID == watermark.id ? Color.accentColor.opacity(0.14) : .clear,
+                            }.padding(6).background(store.selectedWatermarkID == watermark.id ? AppPalette.accent.opacity(0.14) : .clear,
                                                     in: RoundedRectangle(cornerRadius: 4))
                         }.buttonStyle(.plain)
                     }
                     if let watermark = store.selectedWatermark {
                         HStack { Text("缩放"); Spacer(); Text("\(Int(watermark.scale * 100))%").monospacedDigit() }
-                        Slider(value: watermarkValue(watermark.id, rotation: false), in: 0.05...3, onEditingChanged: continuousEdit)
+                        AppSlider(value: watermarkValue(watermark.id, rotation: false), in: 0.05...3, onEditingChanged: continuousEdit)
+                            .accessibilityLabel("水印缩放")
                         HStack { Text("旋转"); Spacer(); Text("\(Int(watermark.rotation))°").monospacedDigit() }
-                        Slider(value: watermarkValue(watermark.id, rotation: true), in: -180...180, onEditingChanged: continuousEdit)
+                        AppSlider(value: watermarkValue(watermark.id, rotation: true), in: -180...180, onEditingChanged: continuousEdit)
+                            .accessibilityLabel("水印旋转")
                         Button(role: .destructive) { store.deleteWatermark() } label: { Label("删除水印", systemImage: "trash") }
                     }
                 }
             }.font(.callout).padding(16)
-        }.background(Color(NSColor.windowBackgroundColor))
+        }.background(AppPalette.background)
     }
 
     private func watermarkValue(_ id: UUID, rotation: Bool) -> Binding<Double> {
@@ -162,12 +194,27 @@ struct CropEditorView: View {
     }
     private func continuousEdit(_ editing: Bool) { if editing { store.beginChange() } else { store.endChange() } }
 
+    private func openWatermarkLibrary() {
+        store.tool = .watermark
+        showingWatermarkLibrary = true
+    }
+
     private func addWatermark() {
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.image]; panel.canChooseDirectories = false
+        let panel = AppFilePanels.open(title: "选择水印图片", prompt: "选择水印")
+        panel.allowedContentTypes = [.image]
+        panel.canChooseDirectories = false
         if !lastWatermarkDir.isEmpty { panel.directoryURL = URL(fileURLWithPath: lastWatermarkDir) }
-        guard panel.runModal() == .OK, let url = panel.url, let image = NSImage(contentsOf: url) else { return }
-        lastWatermarkDir = url.deletingLastPathComponent().path
-        store.addWatermark(image)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let library = watermarkPreferences.library
+            let imported = try library.importImage(from: url, name: "", note: "")
+            guard let image = library.image(for: imported.id) else {
+                throw WatermarkLibraryError.invalidImage(url.lastPathComponent)
+            }
+            lastWatermarkDir = url.deletingLastPathComponent().path
+            store.addWatermark(image, sourceURL: library.imageURL(for: imported))
+            showingWatermarkLibrary = false
+        } catch { store.message = error.localizedDescription }
     }
 
     private func save() {
@@ -263,7 +310,7 @@ final class CropCanvasView: NSView {
         context.saveGState()
         defer { context.restoreGState() }
         context.clip(to: bounds)
-        NSColor.controlBackgroundColor.setFill(); bounds.fill()
+        AppPalette.nsSurface.setFill(); bounds.fill()
         guard let store, let snapshot = CropRenderSnapshot(store, preview: true) else { return }
         context.saveGState(); context.translateBy(x: origin.x, y: origin.y); context.scaleBy(x: displayScale, y: displayScale)
         CropRenderer.draw(snapshot, in: context)
@@ -285,7 +332,7 @@ final class CropCanvasView: NSView {
         let handleRadius = 4 / displayScale
         for handle in CropHandle.allCases where store.tool != .watermark {
             let point = handle.point(on: rect); context.setFillColor(NSColor.white.cgColor); context.fillEllipse(in: CGRect(x: point.x - handleRadius, y: point.y - handleRadius, width: handleRadius * 2, height: handleRadius * 2))
-            context.setStrokeColor(NSColor.controlAccentColor.cgColor); context.strokeEllipse(in: CGRect(x: point.x - handleRadius, y: point.y - handleRadius, width: handleRadius * 2, height: handleRadius * 2))
+            context.setStrokeColor(AppPalette.nsAccent.cgColor); context.strokeEllipse(in: CGRect(x: point.x - handleRadius, y: point.y - handleRadius, width: handleRadius * 2, height: handleRadius * 2))
         }
         if store.tool == .watermark, let watermark = store.selectedWatermark { drawWatermarkSelection(watermark, context: context) }
         context.restoreGState()
@@ -293,7 +340,7 @@ final class CropCanvasView: NSView {
             let point = rotationHandlePoint
             let frame = CGRect(x: point.x - 10, y: point.y - 10, width: 20, height: 20)
             NSColor.white.setFill(); NSBezierPath(ovalIn: frame).fill()
-            NSColor.controlAccentColor.setStroke()
+            AppPalette.nsAccent.setStroke()
             let outline = NSBezierPath(ovalIn: frame); outline.lineWidth = 1.5; outline.stroke()
             NSColor.white.setStroke()
             let stem = NSBezierPath(); stem.move(to: CGPoint(x: point.x, y: point.y + 10))
@@ -525,7 +572,7 @@ final class CropCanvasView: NSView {
         context.rotate(by: store.state.rotation * .pi / 180); context.scaleBy(x: store.state.imageScale, y: store.state.imageScale)
         context.translateBy(x: watermark.offset.width, y: watermark.offset.height); context.rotate(by: CGFloat(watermark.rotation) * .pi / 180)
         let size = watermarkSize(watermark), scale = displayScale * store.state.imageScale
-        context.setStrokeColor(NSColor.controlAccentColor.cgColor); context.setLineWidth(1.5 / scale)
+        context.setStrokeColor(AppPalette.nsAccent.cgColor); context.setLineWidth(1.5 / scale)
         context.stroke(CGRect(x: -size.width / 2, y: -size.height / 2, width: size.width, height: size.height))
         let rotationY = -size.height / 2 - 26 / scale
         context.move(to: CGPoint(x: 0, y: -size.height / 2)); context.addLine(to: CGPoint(x: 0, y: rotationY)); context.strokePath()

@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+enum ProjectSidebarMetrics {
+    static let dividerWidth: CGFloat = 8
+}
+
 /// Keeps the main content mounted while a sidebar opens, closes or changes width.
 struct ProjectSidebarSplit<Sidebar: View, Content: View>: View {
     let isPresented: Bool
@@ -13,7 +17,7 @@ struct ProjectSidebarSplit<Sidebar: View, Content: View>: View {
     @ViewBuilder var content: () -> Content
     @State private var dragWidth: CGFloat?
 
-    private let dividerWidth: CGFloat = 8
+    private let dividerWidth = ProjectSidebarMetrics.dividerWidth
 
     var body: some View {
         GeometryReader { geometry in
@@ -169,7 +173,7 @@ private final class ProjectSidebarDividerView: NSView {
         let highlighted = isHovered || startX != nil
         let lineWidth: CGFloat = (highlighted ? 3 : 1) / scale
         let x = round((bounds.midX - lineWidth / 2) * scale) / scale
-        (highlighted ? NSColor.controlAccentColor : NSColor.separatorColor).setFill()
+        (highlighted ? AppPalette.nsAccent : AppPalette.nsBorder).setFill()
         NSRect(x: x, y: bounds.minY, width: lineWidth, height: bounds.height).fill()
     }
 

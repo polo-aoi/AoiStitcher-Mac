@@ -3,23 +3,17 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Keep pending imports alive if the main window closes, and finish metadata writes before quitting.
-@MainActor final class ProjectLibraryLifecycle: NSObject, NSApplicationDelegate {
-    static var library: ProjectLibraryStore?
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let library = Self.library else { return .terminateNow }
-        guard library.isImporting else { return library.flushPendingSaves() ? .terminateNow : .terminateCancel }
-        Task { @MainActor in
-            while library.isImporting { try? await Task.sleep(for: .milliseconds(50)) }
-            sender.reply(toApplicationShouldTerminate: library.flushPendingSaves())
-        }
-        return .terminateLater
-    }
-}
-
 struct ContentView: View {
-    @StateObject private var library = ProjectLibraryStore()
+    @StateObject private var library: ProjectLibraryStore
+
+    init(projectRoot: URL = AppPreferences.projectRootURL()) {
+        _library = StateObject(wrappedValue: ProjectLibraryStore(projectsDirectory: projectRoot))
+        if LibraryEnvironment.showPaperImport {
+            _mode = State(initialValue: ProjectOperation.freeCanvas.rawValue)
+            _directCollage = State(initialValue: ProjectEditorRequest(operation: .freeCanvas, urls: [], mode: .replace))
+        }
+    }
+
     @StateObject private var materialNavigation = ProjectMaterialNavigation()
     @Environment(\.openSettings) private var openSettings
     @AppStorage("colorSchemeStyle") private var theme = AppPreferences.defaultTheme
@@ -54,23 +48,30 @@ struct ContentView: View {
             }
         }
         .environmentObject(materialNavigation)
-        .frame(minWidth: 1020, minHeight: 740)
-        .preferredColorScheme(theme == 2 ? .dark : .light)
-        .background {
+        .projectNavigation(
             ProjectWindowNavigation(
                 selectedWorkspace: library.currentProject != nil || directCollage != nil ? mode : nil,
                 workspaces: AppPreferences.workspaceOrder(from: storedWorkspaceOrder),
-                homeEnabled: !workspaceBusy && !library.isImporting,
-                navigationEnabled: !workspaceBusy && !library.isImporting,
+                homeEnabled: !workspaceBusy && !library.isImporting && !library.isRepairing,
+                navigationEnabled: !workspaceBusy && !library.isImporting && !library.isRepairing,
                 materialSelectionCount: mode == "library" ? materialNavigation.selectionCount : 0,
                 onHome: { if library.currentProject != nil || directCollage != nil { homeRequest += 1 } },
                 onSelectWorkspace: { workspace in
-                    guard !workspaceBusy && !library.isImporting else { return }
+                    guard !workspaceBusy && !library.isImporting && !library.isRepairing else { return }
                     mode = materialNavigation.selectWorkspace(workspace, from: mode)
                 },
                 onSettings: { openSettings() }
-            ).frame(width: 0, height: 0)
-        }
+            )
+        )
+        // The compact title bar is outside the workspace's layout area.
+        .frame(minWidth: 1020, minHeight: 700)
+        .background { WindowCloseGuard().frame(width: 0, height: 0) }
+        .background(AppPalette.background)
+        .foregroundStyle(AppPalette.text)
+        .tint(AppPalette.accent)
+        .buttonStyle(.appSecondary)
+        .textFieldStyle(.appRoundedBorder)
+        .preferredColorScheme(AppPalette.preferredScheme(theme))
         .onChange(of: library.currentProject?.id) { _, _ in
             materialNavigation.reset()
             mode = "library"
@@ -78,6 +79,7 @@ struct ContentView: View {
         }
         .onChange(of: directCollage?.id) { _, _ in materialNavigation.reset() }
         .onAppear {
+            AppPreferences.prepareFirstUseGuides(hasProjects: !library.projects.isEmpty)
             if directCollage == nil { ProjectLibraryLifecycle.library = library }
         }
         .alert("项目素材库", isPresented: Binding(
@@ -112,7 +114,7 @@ private struct ProjectHomeView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("你的图片项目").font(.largeTitle.bold())
                 Text("整理照片，或直接开始拼图。")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
             }
 
             HStack(spacing: 18) {
@@ -120,44 +122,60 @@ private struct ProjectHomeView: View {
                 directCollageCard
             }
 
-            if library.projects.isEmpty {
-                Spacer()
-                VStack(spacing: 16) {
-                    Image(systemName: "square.stack.3d.up").font(.system(size: 52, weight: .light))
-                        .foregroundStyle(.secondary)
-                    Text("还没有图片项目").font(.title2.weight(.semibold))
-                    Text("从左上方创建项目整理照片，也可以从右上方直接开始拼图。")
-                        .foregroundStyle(.secondary)
-                }.frame(maxWidth: .infinity)
-                Spacer()
-            } else {
-                HStack {
-                    Text("全部项目").font(.headline)
-                    Spacer()
-                    Text("双击打开 · 按创建时间排序")
-                        .font(.caption).foregroundStyle(.secondary)
+            VStack(spacing: 16) {
+                if library.projects.isEmpty {
+                    VStack(spacing: 16) {
+                        Image(systemName: "square.stack.3d.up").font(.system(size: 52, weight: .light))
+                            .foregroundStyle(AppPalette.secondaryText)
+                        Text("还没有图片项目").font(.title2.weight(.semibold))
+                        Text("从左上方创建项目整理照片，也可以从右上方直接开始拼图。")
+                            .foregroundStyle(AppPalette.secondaryText)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    HStack {
+                        Text("全部项目").font(.headline)
+                        Spacer()
+                        Text("双击打开 · 按创建时间排序")
+                            .font(.caption).foregroundStyle(AppPalette.secondaryText)
+                    }
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
+                            ForEach(library.projects) { project in
+                                ProjectCoverCard(
+                                    library: library,
+                                    project: project,
+                                    onOpen: { library.openProject(id: project.id) },
+                                    onRename: { renamingProject = project; renamingText = project.name },
+                                    onReveal: { library.revealProjectInFinder(id: project.id) },
+                                    onDelete: { deletingProject = project },
+                                    onRepair: { repairProject(project) },
+                                    showsFocusRing: $showsProjectFocus
+                                )
+                            }
+                        }.padding(2).projectOverlayScrollbars()
+                    }
                 }
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 16)], spacing: 16) {
-                        ForEach(library.projects) { project in
-                            ProjectCoverCard(
-                                library: library,
-                                project: project,
-                                onOpen: { library.openProject(id: project.id) },
-                                onRename: { renamingProject = project; renamingText = project.name },
-                                onReveal: { library.revealProjectInFinder(id: project.id) },
-                                onDelete: { deletingProject = project },
-                                onRepair: { repairProject(project) },
-                                showsFocusRing: $showsProjectFocus
-                            )
-                        }
-                    }.padding(2).projectOverlayScrollbars()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if !library.isImporting, !library.isRepairing, library.message == nil,
+                   renamingProject == nil, deletingProject == nil {
+                    FirstUseGuide(tip: .welcome)
                 }
             }
             Text("项目会自动保存素材、照片组和处理状态。拼图编辑草稿暂不保存。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(AppPalette.secondaryText)
         }
         .padding(36)
+        .disabled(library.isRepairing)
+        .overlay {
+            if library.isRepairing {
+                ZStack {
+                    AppPalette.background.opacity(0.75)
+                    ProgressView("正在核对缺失照片…").controlSize(.regular)
+                }.allowsHitTesting(true)
+            }
+        }
         .contentShape(Rectangle())
         .onKeyPress(.tab) {
             showsProjectFocus = true
@@ -166,13 +184,13 @@ private struct ProjectHomeView: View {
         .sheet(item: $renamingProject) { project in
             VStack(alignment: .leading, spacing: 18) {
                 Text("重命名项目").font(.title2.weight(.semibold))
-                TextField("项目名称", text: $renamingText).textFieldStyle(.roundedBorder)
+                TextField("项目名称", text: $renamingText).textFieldStyle(.appRoundedBorder)
                     .onSubmit(confirmRename)
                 HStack {
                     Spacer()
                     Button("取消") { renamingProject = nil }.keyboardShortcut(.cancelAction)
                     Button("重命名", action: confirmRename)
-                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .buttonStyle(.appPrimary).keyboardShortcut(.defaultAction)
                         .disabled(renamingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }.padding(24).frame(width: 380)
@@ -200,19 +218,19 @@ private struct ProjectHomeView: View {
             Image(systemName: symbol)
                 .font(.system(size: 32, weight: .light))
                 .frame(width: 40)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(AppPalette.accent)
                 .scaleEffect(isEmphasized && !reduceMotion ? 1.06 : 1)
             VStack(alignment: .leading, spacing: 6) {
                 Text(title).font(.title3.weight(.semibold))
-                Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                Text(subtitle).font(.callout).foregroundStyle(AppPalette.secondaryText)
             }
             Spacer(minLength: 0)
         }
     }
 
     private func entryBackground(isTargeted: Bool = false, isHovered: Bool = false) -> some View {
-        entryShape.fill(Color.accentColor.opacity(isTargeted ? 0.15 : (isHovered ? 0.09 : 0.05)))
-            .overlay(entryShape.strokeBorder(Color.accentColor.opacity(isTargeted ? 1 : (isHovered ? 0.6 : 0.3)),
+        entryShape.fill(AppPalette.accent.opacity(isTargeted ? 0.15 : (isHovered ? 0.09 : 0.05)))
+            .overlay(entryShape.strokeBorder(AppPalette.accent.opacity(isTargeted ? 1 : (isHovered ? 0.6 : 0.3)),
                                             style: StrokeStyle(lineWidth: 1.5, dash: [7, 5])))
     }
 
@@ -227,7 +245,7 @@ private struct ProjectHomeView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Label("点击选择，或拖入文件夹 / 图片", systemImage: "square.and.arrow.down")
                         .font(.callout.weight(.medium))
-                    Text("照片保留在原始位置").font(.caption).foregroundStyle(.secondary)
+                    Text("照片保留在原始位置").font(.caption).foregroundStyle(AppPalette.secondaryText)
                 }
                 .frame(height: 62, alignment: .leading)
             }
@@ -271,11 +289,11 @@ private struct ProjectHomeView: View {
                 Text(operation.title).font(.callout.weight(.medium))
             }
             .frame(maxWidth: .infinity).frame(height: 62)
-            .foregroundStyle(Color.accentColor)
-            .background(Color.accentColor.opacity(targeted ? 0.18 : (hovered ? 0.11 : 0.06)),
+            .foregroundStyle(AppPalette.accent)
+            .background(AppPalette.accent.opacity(targeted ? 0.18 : (hovered ? 0.11 : 0.06)),
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.accentColor.opacity(targeted ? 1 : (hovered ? 0.55 : 0.2)), lineWidth: targeted ? 2 : 1))
+                .strokeBorder(AppPalette.accent.opacity(targeted ? 1 : (hovered ? 0.55 : 0.2)), lineWidth: targeted ? 2 : 1))
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovered)
         }
@@ -326,14 +344,13 @@ private struct ProjectHomeView: View {
     }
 
     private func repairProject(_ project: ProjectSummary) {
-        let panel = NSOpenPanel()
+        let panel = AppFilePanels.open(title: "修复缺失照片", prompt: "开始修复",
+                                       message: "选择原图的新位置。将核对文件名、子目录和文件大小，无法确定的照片会跳过。")
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "开始修复"
-        panel.message = "选择缺失照片现在所在的位置（会按文件名在子文件夹里自动匹配）。"
         if panel.runModal() == .OK, let folder = panel.url {
-            library.repairProject(id: project.id, locatingIn: folder)
+            Task { await library.repairProject(id: project.id, locatingIn: folder) }
         }
     }
 
@@ -344,13 +361,12 @@ private struct ProjectHomeView: View {
     }
 
     private func chooseProjectSources() {
-        let panel = NSOpenPanel()
+        let panel = AppFilePanels.open(title: "创建图片项目", prompt: "创建项目",
+                                       message: "选择照片文件夹或多张图片创建项目。文件夹中的子文件夹也会一并读取，原图保留在原始位置。")
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = true
-        panel.prompt = "创建项目"
-        panel.message = "选择照片文件夹或多张图片创建项目。文件夹中的子文件夹也会一并读取，原图保留在原始位置。"
         if panel.runModal() == .OK { _ = createProjectFromDrop(panel.urls) }
     }
 }
@@ -401,12 +417,12 @@ private struct ProjectCoverCard: View {
             infoArea
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: cardShape)
+        .background(AppPalette.surface, in: cardShape)
         .clipShape(cardShape)
         .overlay {
-            cardShape.strokeBorder(.quaternary).allowsHitTesting(false)
+            cardShape.strokeBorder(AppPalette.border).allowsHitTesting(false)
             if isFocused && showsFocusRing {
-                cardShape.strokeBorder(Color.accentColor, lineWidth: 2).allowsHitTesting(false)
+                cardShape.strokeBorder(AppPalette.accent, lineWidth: 2).allowsHitTesting(false)
             }
         }
         .contentShape(cardShape)
@@ -445,7 +461,7 @@ private struct ProjectCoverCard: View {
                         Image(systemName: "photo.on.rectangle.angled").font(.system(size: 28, weight: .light))
                         Text("还没有照片").font(.caption)
                     }
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
                 }
             } else {
                 HStack(spacing: 2) {
@@ -485,7 +501,7 @@ private struct ProjectCoverCard: View {
             HStack(spacing: 8) {
                 Text(project.createdAt, format: .dateTime.year().month().day().hour().minute()
                     .locale(Locale(identifier: "zh_CN")))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(AppPalette.secondaryText)
                 if project.missingCount > 0 {
                     Label("\(project.missingCount) 张缺图", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption2).foregroundStyle(.orange)
@@ -539,6 +555,7 @@ private struct ProjectWorkspaceView: View {
     let initialRequest: ProjectEditorRequest?
     let onReturnHome: () -> Void
     @StateObject private var bridge = ProjectEditorBridge()
+    @ObservedObject private var papers = PaperLibraryStore.shared
     @StateObject private var canvasStore = CanvasStore()
     @StateObject private var gridCollageStore = GridCollageStore()
     @State private var isMaterialDispatchPresented = false
@@ -546,10 +563,23 @@ private struct ProjectWorkspaceView: View {
     @State private var didSendInitialRequest = false
     @AppStorage(AppPreferences.workspaceOrderKey) private var storedWorkspaceOrder = ""
 
-    private var isBusy: Bool {
-        library.isImporting || library.duplicateImportRequest != nil
-            || bridge.activeExportCount > 0 || bridge.request != nil
-            || bridge.statuses.values.contains(where: { $0.isBusy }) || isMaterialDispatchPresented
+    private var exitState: WorkspaceExitState {
+        WorkspaceExitState(library: library, bridge: bridge, hasOpenDialog: isMaterialDispatchPresented,
+                           paperBusy: papers.isBusy)
+    }
+
+    private var isBusy: Bool { exitState == .busy }
+
+    // All three editors remain mounted, including the two hidden ones. Wait
+    // for a real photo in the active editor, ignoring paper-only canvases.
+    private var editorTip: FirstUseTip? {
+        guard !isBusy, !confirmsReturnHome, library.message == nil else { return nil }
+        switch AppWorkspace(rawValue: mode) {
+        case .gridCollage: return gridCollageStore.photoCount > 0 ? .grid : nil
+        case .freeCanvas: return canvasStore.photoCount > 0 ? .canvas : nil
+        case .longStitch: return bridge.status(for: .longStitch).count > 0 ? .stitch : nil
+        case nil: return nil
+        }
     }
 
     var body: some View {
@@ -571,25 +601,44 @@ private struct ProjectWorkspaceView: View {
                 .disabled(mode != "library")
                 .accessibilityHidden(mode != "library")
             }
-            ForEach(AppPreferences.workspaceOrder(from: storedWorkspaceOrder)) { workspace in
-                workspaceView(workspace)
-                    .opacity(mode == workspace.rawValue ? 1 : 0)
-                    .zIndex(mode == workspace.rawValue ? 1 : 0)
-                    .allowsHitTesting(mode == workspace.rawValue)
-                    .disabled(mode != workspace.rawValue)
-                    .accessibilityHidden(mode != workspace.rawValue)
+            EditorMaterialSplit(library: library, workspace: mode, isBusy: isBusy) {
+                ZStack {
+                    ForEach(AppPreferences.workspaceOrder(from: storedWorkspaceOrder)) { workspace in
+                        workspaceView(workspace)
+                            .opacity(mode == workspace.rawValue ? 1 : 0)
+                            .zIndex(mode == workspace.rawValue ? 1 : 0)
+                            .allowsHitTesting(mode == workspace.rawValue)
+                            .disabled(mode != workspace.rawValue)
+                            .accessibilityHidden(mode != workspace.rawValue)
+                    }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if let editorTip {
+                        FirstUseGuide(tip: editorTip)
+                            .id(editorTip)
+                            .padding(.leading, 8).padding(.bottom, 72)
+                    }
+                }
             }
+            .opacity(mode == "library" ? 0 : 1)
+            .allowsHitTesting(mode != "library")
+            .disabled(mode == "library")
+            .accessibilityHidden(mode == "library")
         }
         .padding(8)
         .environmentObject(library)
         .environmentObject(bridge)
         .onAppear {
+            ProjectLibraryLifecycle.bridge = bridge
             if let request = initialRequest, !request.urls.isEmpty, !didSendInitialRequest {
                 didSendInitialRequest = true
                 if request.operation == .gridCollage { gridCollageStore.setSlotCount(request.urls.count) }
                 bridge.send(operation: request.operation, urls: request.urls, mode: request.mode)
             }
             navigationBusy = isBusy
+        }
+        .onDisappear {
+            if ProjectLibraryLifecycle.bridge === bridge { ProjectLibraryLifecycle.bridge = nil }
         }
         .onChange(of: isBusy) { _, busy in navigationBusy = busy }
         .onChange(of: homeRequest) { _, _ in requestHome() }
@@ -605,8 +654,7 @@ private struct ProjectWorkspaceView: View {
 
     private func requestHome() {
         guard !isBusy, library.currentProject?.id == projectID else { return }
-        if bridge.statuses.values.contains(where: { $0.hasUnexportedChanges })
-            || (library.isTemporarySession && library.currentProject?.activeAssets.isEmpty == false) {
+        if exitState == .confirm {
             confirmsReturnHome = true
         } else {
             returnHome()
@@ -628,28 +676,18 @@ private struct ProjectWorkspaceView: View {
 }
 
 /// Rebuilt on document edits, not on selection changes or thumbnail completions.
-private struct ProjectMaterialCatalog {
+struct ProjectMaterialCatalog {
     var assets: [ProjectAsset] = []
     var materialAssets: [ProjectAsset] = []
     var byID: [UUID: ProjectAsset] = [:]
-    var badges: [UUID: String] = [:]
+    var assetIDs: Set<UUID> = []
 
     init(_ document: ProjectDocument? = nil) {
         guard let document else { return }
         assets = document.orderedActiveAssets
         materialAssets = assets.filter { $0.groupID == nil }
         byID = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
-        var counts: [UUID: [ProjectOperation: Int]] = [:]
-        for record in document.exports {
-            for id in Set(record.assetIDs) {
-                counts[id, default: [:]][record.operation, default: 0] += 1
-            }
-        }
-        for asset in assets {
-            let details = (counts[asset.id] ?? [:]).sorted { $0.key.rawValue < $1.key.rawValue }
-                .map { "\($0.key.title) \($0.value) 次" }
-            badges[asset.id] = details.isEmpty ? "尚未导出" : details.joined(separator: "、")
-        }
+        assetIDs = Set(byID.keys)
     }
 }
 
@@ -660,7 +698,7 @@ private struct ProjectDispatch: Identifiable {
     let offersGrouping: Bool
 }
 
-private struct ProjectLibraryView: View {
+struct ProjectLibraryView: View {
     @ObservedObject var library: ProjectLibraryStore
     let projectID: UUID
     let isActive: Bool
@@ -670,6 +708,7 @@ private struct ProjectLibraryView: View {
     @EnvironmentObject private var materialNavigation: ProjectMaterialNavigation
     @AppStorage(AppPreferences.workspaceOrderKey) private var storedWorkspaceOrder = ""
     @AppStorage(AppPreferences.skipGroupingPromptKey) private var skipGroupingPrompt = false
+    @AppStorage(AppPreferences.quickGroupPlacementKey) private var quickGroupPlacement = QuickGroupPlacement.defaultValue
     @AppStorage("projectLibrary.groupSidebarWidth") private var groupSidebarWidth = 340.0
     @State private var selection: Set<UUID> = []
     @State private var selectedGroupID: UUID?
@@ -680,8 +719,8 @@ private struct ProjectLibraryView: View {
     @State private var draggedGroupID: UUID?
     @State private var groupDropInsertionIndex: Int?
     @State private var groupDropTargetID: UUID?
-    @State private var assetDropTargetGroupID: UUID?
-    @State private var isBlankGroupDropTarget = false
+    @State private var photoDropTarget: ProjectPhotoDropTarget?
+    @State private var showingGroupingHelp = false
 
     private var showsModal: Bool { dispatch != nil }
 
@@ -689,16 +728,16 @@ private struct ProjectLibraryView: View {
     private var materialAssets: [ProjectAsset] { catalog.materialAssets }
     private var groups: [ProjectPhotoGroup] { library.currentProject?.groups ?? [] }
     private var activeSelection: Set<UUID> { selectedGroupID == nil ? selection : groupSelection }
-    private var selectedAssets: [ProjectAsset] { orderedForDispatch(activeSelection) }
-    private var selectedCount: Int { selectedAssets.count }
+    private var guidance: ProjectMaterialGuidance {
+        ProjectMaterialGuidance(hasPhotos: !assets.isEmpty, hasMaterials: !materialAssets.isEmpty,
+                                selectedCount: activeSelection.count, inGroup: selectedGroupID != nil,
+                                canCreate: !newGroupSelection.isEmpty)
+    }
     private var assetURLs: [UUID: URL] {
         Dictionary(uniqueKeysWithValues: materialAssets.map { ($0.id, library.assetURL($0)) })
     }
     private var operations: [ProjectOperation] {
         AppPreferences.workspaceOrder(from: storedWorkspaceOrder).compactMap { ProjectOperation(rawValue: $0.rawValue) }
-    }
-    private var badges: [UUID: String] {
-        catalog.badges
     }
 
     var body: some View {
@@ -717,7 +756,6 @@ private struct ProjectLibraryView: View {
                             thumbnailSize: CGFloat(library.currentProject?.thumbnailSize ?? 128),
                             viewZoom: .constant(1), fitRequest: 0,
                             thumbnails: thumbnails, assetURLs: assetURLs, isActive: isActive && !showsModal,
-                            badges: badges,
                             onMove: library.moveAssets,
                             onImport: { urls, point in library.importURLs(urls, at: point) },
                             onActivate: { id in selection = [id] },
@@ -745,11 +783,11 @@ private struct ProjectLibraryView: View {
                         if materialAssets.isEmpty {
                             VStack(spacing: 12) {
                                 Image(systemName: assets.isEmpty ? "photo.on.rectangle.angled" : "rectangle.stack")
-                                    .font(.system(size: 36)).foregroundStyle(.secondary)
+                                    .font(.system(size: 36)).foregroundStyle(AppPalette.secondaryText)
                                 Text(assets.isEmpty ? "把照片或文件夹拖进来" : "这里显示未分组的照片")
                                     .font(.headline)
                                 Text(assets.isEmpty ? "也可以点击上方「导入素材」" : "右侧照片可拖回这里，或按 Delete 移回素材")
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(AppPalette.secondaryText)
                             }.allowsHitTesting(false)
                         }
                     }
@@ -761,22 +799,55 @@ private struct ProjectLibraryView: View {
                 Text("·")
                 Text("未分组 \(materialAssets.count) 张 · 项目共 \(assets.count) 张")
                 Spacer()
-                Text("空格预览 · 回车分组")
-            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.vertical, 8)
+                HStack(spacing: 12) {
+                    if isActive, !showsModal, guidance.offersQuickGroup {
+                        HStack(spacing: 6) {
+                            Capsule().fill(AppPalette.accent).frame(width: 2, height: 12)
+                                .accessibilityHidden(true)
+                            Text("拖到两栏分隔线快速拼组 · 新组\(quickGroupPlacement.shortTitle)")
+                        }
+                        .accessibilityIdentifier("project-grouping-hint")
+                    } else if guidance != .empty {
+                        Text("⌘ 点选多张 · 空格预览")
+                    }
+                    Button {
+                        showingGroupingHelp.toggle()
+                    } label: {
+                        Label("建组方法", systemImage: "questionmark.circle")
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SettingsLink())
+                    .accessibilityIdentifier("project-grouping-help")
+                    .popover(isPresented: $showingGroupingHelp, arrowEdge: .top) {
+                        ProjectGroupingHelp()
+                    }
+                }
+                .lineLimit(1)
+                .modifier(HideDuringProjectPhotoDrag())
+            }.font(.caption).foregroundStyle(AppPalette.secondaryText).padding(.horizontal, 12).padding(.vertical, 8)
         }
+        .overlay(alignment: .bottomTrailing) {
+            if isActive, !assets.isEmpty, !library.isImporting, !library.isRepairing,
+               activeSelection.isEmpty, !showingGroupingHelp, !showsModal,
+               library.message == nil, library.duplicateImportRequest == nil {
+                FirstUseGuide(tip: .materials)
+                    .padding(.trailing, 14).padding(.bottom, 42)
+                    .modifier(HideDuringProjectPhotoDrag())
+            }
+        }
+        .modifier(ProjectGroupDropArea(isActive: isActive && !showsModal,
+                                       validAssetIDs: catalog.assetIDs, placement: quickGroupPlacement,
+                                       onCreateGroup: createGroup,
+                                       onQuickTargetChange: { updateDropTarget(.divider, targeted: $0) }))
         .onAppear {
             guard library.currentProject?.id == projectID else { return }
             refreshCatalog()
             library.boardViewZoom = 1
-            publishSelectionCount()
+            publishSelection()
         }
-        .onChange(of: selectedCount) { _, _ in publishSelectionCount() }
-        .onChange(of: isActive) { _, _ in publishSelectionCount() }
-        .onDisappear { materialNavigation.reset() }
-        .onChange(of: materialNavigation.request?.id) { _, _ in
-            guard let request = materialNavigation.request else { return }
-            materialNavigation.consumeRequest(id: request.id)
-            prepareDispatch(request.operation, ids: activeSelection)
+        .onChange(of: sidebarSelection) { _, _ in publishSelection() }
+        .onChange(of: isActive) { _, active in
+            if active { publishSelection() } else { showingGroupingHelp = false }
         }
         .onChange(of: library.currentProject?.modifiedAt) { _, _ in refreshCatalog() }
         .onChange(of: showsModal) { _, value in isDispatchPresented = value }
@@ -787,7 +858,7 @@ private struct ProjectLibraryView: View {
                 if onSend(request.operation, orderedAssets.map { library.assetURL($0) }, importMode) {
                     // Delay organization and preferences until all prompts are
                     // accepted. Cancelling never moves photos or hides guidance.
-                    if shouldGroup { createGroup(Set(orderedAssets.map(\.id))) }
+                    if shouldGroup { _ = createGroup(Set(orderedAssets.map(\.id)), at: nil) }
                     if suppressPrompt { skipGroupingPrompt = true }
                     dispatch = nil
                 }
@@ -795,13 +866,20 @@ private struct ProjectLibraryView: View {
         }
     }
 
-    private func publishSelectionCount() {
-        materialNavigation.selectionCount = isActive ? selectedCount : 0
+    private var sidebarSelection: ProjectMaterialNavigation.Selection {
+        .init(ids: activeSelection, groupID: selectedGroupID,
+              wholeGroup: selectedGroupID != nil && selectedWholeGroupID == selectedGroupID)
+    }
+
+    private func publishSelection() {
+        guard isActive, materialNavigation.selection != sidebarSelection else { return }
+        materialNavigation.selection = sidebarSelection
     }
 
     private var libraryToolbar: some View {
-        ProjectMaterialToolbar(selectedCount: selectedCount, isImporting: library.isImporting,
-                               onImport: library.importPanel) {
+        ProjectMaterialToolbar(guidance: guidance, groupCount: groups.count,
+                               dropTarget: photoDropTarget, placement: quickGroupPlacement,
+                               isImporting: library.isImporting, onImport: library.importPanel) {
             thumbnailControls
         }
     }
@@ -809,8 +887,8 @@ private struct ProjectLibraryView: View {
     private var thumbnailControls: some View {
         let linked = library.currentProject?.thumbnailSizesLinked ?? true
         return HStack(spacing: 5) {
-            Text("素材").font(.caption).foregroundStyle(.secondary)
-            Slider(value: Binding(get: { library.currentProject?.thumbnailSize ?? 128 }, set: { size in
+            Text("素材").font(.caption).foregroundStyle(AppPalette.secondaryText)
+            AppSlider(value: Binding(get: { library.currentProject?.thumbnailSize ?? 128 }, set: { size in
                 guard library.currentProject?.id == projectID else { return }
                 library.setThumbnailSize(size)
             }), in: ProjectMaterialLayout.thumbnailRange, onEditingChanged: { editing in
@@ -826,15 +904,15 @@ private struct ProjectLibraryView: View {
             } label: {
                 Image(systemName: linked ? "lock.fill" : "lock.open")
                     .frame(width: 24, height: 24)
-                    .foregroundStyle(linked ? Color.accentColor : Color.secondary)
-                    .background(linked ? Color.accentColor.opacity(0.12) : .clear,
+                    .foregroundStyle(linked ? AppPalette.accent : AppPalette.secondaryText)
+                    .background(linked ? AppPalette.accent.opacity(0.12) : .clear,
                                 in: RoundedRectangle(cornerRadius: 4))
             }
             .buttonStyle(.plain)
             .help(linked ? "已锁定：任一滑块同时调整两区。点击可独立调整。" : "独立调整。点击锁定后，下一次拖动会同步另一侧。")
             .accessibilityLabel("联动缩略图大小")
             .accessibilityValue(linked ? "已锁定" : "已解锁")
-            Slider(value: Binding(get: { library.currentProject?.groupThumbnailSize ?? 128 }, set: { size in
+            AppSlider(value: Binding(get: { library.currentProject?.groupThumbnailSize ?? 128 }, set: { size in
                 guard library.currentProject?.id == projectID else { return }
                 library.setGroupThumbnailSize(size)
             }), in: ProjectMaterialLayout.thumbnailRange, onEditingChanged: { editing in
@@ -844,24 +922,36 @@ private struct ProjectLibraryView: View {
                 .frame(width: 76)
                 .help("照片组缩略图大小：\(Int(library.currentProject?.groupThumbnailSize ?? 128))")
                 .accessibilityLabel("照片组缩略图大小")
-            Text("分组").font(.caption).foregroundStyle(.secondary)
+            Text("分组").font(.caption).foregroundStyle(AppPalette.secondaryText)
         }.fixedSize()
+    }
+
+    /// Creating a group selects all its members. Don't offer to recreate
+    /// that same group, but allow a subset to be split into a new one.
+    private var newGroupSelection: Set<UUID> {
+        guard let selectedGroupID else {
+            guard selection.allSatisfy({ id in
+                guard let asset = catalog.byID[id] else { return false }
+                return asset.groupID == nil
+            }) else { return [] }
+            return selection
+        }
+        guard let group = groups.first(where: { $0.id == selectedGroupID }),
+              groupSelection.count < group.assetIDs.count,
+              groupSelection.allSatisfy({ catalog.byID[$0]?.groupID == selectedGroupID }) else { return [] }
+        return groupSelection
     }
 
     private var groupPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("照片组").font(.headline)
-                Text("\(groups.count)").foregroundStyle(.secondary).monospacedDigit()
-                Spacer()
-                Text("拖到空白处建组").font(.caption).foregroundStyle(.secondary)
-            }.padding(.horizontal, 8).padding(.vertical, 8)
-                .contentShape(Rectangle())
-                .onTapGesture { if isActive && !showsModal { clearSelection() } }
+            ProjectGroupHeader(groupCount: groups.count, placement: quickGroupPlacement,
+                               selectedIDs: newGroupSelection,
+                               validAssetIDs: catalog.assetIDs, isActive: isActive && !showsModal,
+                               onCreateGroup: createGroup, onClearSelection: clearSelection)
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 4) {
+                    LazyVStack(spacing: ProjectGroupListLayout.spacing) {
                         ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                             ProjectPhotoGroupRow(
                                 library: library, group: group,
@@ -878,7 +968,6 @@ private struct ProjectLibraryView: View {
                                 isSelected: selectedWholeGroupID == group.id && groupSelection == Set(group.assetIDs),
                                 isActive: isActive && !showsModal,
                                 canMoveUp: index > 0, canMoveDown: index + 1 < groups.count,
-                                badges: badges,
                                 onChoose: {
                                     selection = []
                                     selectedGroupID = group.id
@@ -920,17 +1009,18 @@ private struct ProjectLibraryView: View {
                                     defer { clearGroupDrag() }
                                     return library.moveGroup(id, relativeTo: group.id, before: before)
                                 },
-                                onAssetDropTargetChange: { targeted in
-                                    if targeted { assetDropTargetGroupID = group.id }
-                                    else if assetDropTargetGroupID == group.id { assetDropTargetGroupID = nil }
-                                },
-                                operations: operations
+                                onAssetDropTargetChange: { updateDropTarget(.group(group.id), targeted: $0) },
+                                operations: operations,
+                                onGather: { ids in _ = createGroup(ids) }
                             )
                             .id(group.id)
                             .overlay {
-                                if assetDropTargetGroupID == group.id {
+                                if photoDropTarget == .group(group.id) {
                                     ProjectPhotoGroupRow.outline
-                                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                                        .fill(AppPalette.accent.opacity(0.04))
+                                        .overlay {
+                                            ProjectPhotoGroupRow.outline.strokeBorder(AppPalette.accent, lineWidth: 1.5)
+                                        }
                                         .allowsHitTesting(false)
                                 }
                             }
@@ -938,40 +1028,50 @@ private struct ProjectLibraryView: View {
                         if groups.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "rectangle.stack").font(.title)
-                                Text("拖入一张或多张照片，新建一组")
-                                Text("也可选中照片后按回车")
-                                    .font(.caption)
-                            }.foregroundStyle(.secondary)
+                                if assets.isEmpty {
+                                    Text("导入照片后即可建组")
+                                } else {
+                                    Text("把照片拖到这里建组").fontWeight(.medium)
+                                    Text("也可选中照片后按回车").font(.caption)
+                                }
+                            }.foregroundStyle(AppPalette.secondaryText)
                                 .frame(maxWidth: .infinity).padding(.vertical, 40)
                         }
-                    }.padding(4).projectOverlayScrollbars()
+                    }.padding(ProjectGroupListLayout.spacing).projectOverlayScrollbars()
                         .projectGroupBlankSelection(isActive: isActive && !showsModal,
                                                     onClearSelection: clearSelection)
                         .projectGroupBlankDrop(isActive: isActive && !showsModal,
-                                               validAssetIDs: Set(assets.map(\.id)),
-                                               onCreateGroup: createGroup,
-                                               onTargetChange: { isBlankGroupDropTarget = $0 })
+                                               validAssetIDs: catalog.assetIDs,
+                                               layout: ProjectGroupListLayout(
+                                                   thumbnailSize: CGFloat(library.currentProject?.groupThumbnailSize ?? 128),
+                                                   count: groups.count),
+                                               onInsertGroup: { ids, slot in createGroup(ids, at: slot) },
+                                               onCreateGroup: { ids in createGroup(ids, at: nil) },
+                                               onTargetChange: { updateDropTarget(.insertion, targeted: $0) })
                 }
-                .onChange(of: selectedGroupID) { _, id in
-                    if let id { proxy.scrollTo(id) }
+                .task(id: selectedGroupID) {
+                    guard let id = selectedGroupID else { return }
+                    // A new row and its selection arrive in the same update.
+                    // Wait for LazyVStack to register that row before scrolling.
+                    await Task.yield()
+                    guard !Task.isCancelled, selectedGroupID == id else { return }
+                    proxy.scrollTo(id)
                 }
-                .overlay(alignment: .bottom) {
-                    if isBlankGroupDropTarget {
-                        Label("松开新建照片组", systemImage: "plus.rectangle.on.rectangle")
-                            .font(.callout.weight(.medium))
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                            .background(.regularMaterial, in: Capsule())
-                            .padding(12)
-                            .allowsHitTesting(false)
-                    }
-                }
+                .anchorPreference(key: ProjectGroupListBounds.self, value: .bounds) { $0 }
             }
-        }.background(Color(nsColor: .windowBackgroundColor))
+        }.background(AppPalette.background)
     }
 
     @discardableResult
     private func createGroup(_ ids: Set<UUID>) -> Bool {
-        guard let id = library.createGroup(ids) else { return false }
+        guard let document = library.currentProject, document.id == projectID else { return false }
+        return createGroup(ids, at: quickGroupPlacement.insertionIndex(groupCount: document.groups.count))
+    }
+
+    private func createGroup(_ ids: Set<UUID>, at slot: Int?) -> Bool {
+        guard let document = library.currentProject, document.id == projectID, !ids.isEmpty,
+              ids.isSubset(of: Set(document.activeAssets.map(\.id))),
+              let id = library.createGroup(ids, at: slot) else { return false }
         selection.subtract(ids)
         selectedGroupID = id
         selectedWholeGroupID = id
@@ -983,7 +1083,19 @@ private struct ProjectLibraryView: View {
         draggedGroupID = nil
         groupDropTargetID = nil
         groupDropInsertionIndex = nil
-        assetDropTargetGroupID = nil
+        photoDropTarget = nil
+    }
+
+    private func updateDropTarget(_ target: ProjectPhotoDropTarget, targeted: Bool) {
+        // AppKit may exit a destination during a SwiftUI update or after the
+        // next destination has already been entered. Keep the new hint intact.
+        DispatchQueue.main.async {
+            if targeted {
+                photoDropTarget = target
+            } else if photoDropTarget == target {
+                photoDropTarget = nil
+            }
+        }
     }
 
     private func refreshCatalog() {

@@ -30,7 +30,7 @@ import QuickLookUI
         func configure(_ ids: Set<UUID>) {
             selection = ids
             board.configure(assets: assets, selection: ids, thumbnailSize: 128, viewZoom: 1,
-                            fitRequest: 0, thumbnails: [:], assetURLs: [:], badges: [:],
+                            fitRequest: 0, thumbnails: [:], assetURLs: [:],
                             operations: [], isActive: true)
         }
         func click(_ point: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
@@ -80,7 +80,7 @@ import QuickLookUI
         func setGroupRowMode(_ groupRow: Bool) {
             board.isGroupRow = groupRow
             board.configure(assets: [], selection: [], thumbnailSize: 128, viewZoom: 1,
-                            fitRequest: 0, thumbnails: [:], assetURLs: [:], badges: [:],
+                            fitRequest: 0, thumbnails: [:], assetURLs: [:],
                             operations: [], isActive: true)
         }
         setGroupRowMode(false)
@@ -103,7 +103,7 @@ import QuickLookUI
                 let image = NSImage(size: size)
                 board.configure(assets: assets, selection: Set(assets.map(\.id)), thumbnailSize: 128,
                                 viewZoom: 1, fitRequest: 0, thumbnails: [first.id: image], assetURLs: [:],
-                                badges: [:], operations: [], isActive: true)
+                                operations: [], isActive: true)
                 let blank = size.width < size.height
                     ? CGPoint(x: margin + 12, y: margin + 64)
                     : CGPoint(x: margin + 64, y: margin + 12)
@@ -111,7 +111,7 @@ import QuickLookUI
                 try check(selection.isEmpty,
                           "\(groupRow): aspect-fit letterbox space around a \(size) photo clears selection")
                 board.configure(assets: assets, selection: [], thumbnailSize: 128, viewZoom: 1,
-                                fitRequest: 0, thumbnails: [first.id: image], assetURLs: [:], badges: [:],
+                                fitRequest: 0, thumbnails: [first.id: image], assetURLs: [:],
                                 operations: [], isActive: true)
                 click(CGPoint(x: margin + 64, y: margin + 64))
                 try check(selection == [first.id],
@@ -138,7 +138,7 @@ import QuickLookUI
             marqueeSelection = initial
             marqueeBoard.configure(assets: marqueeAssets, selection: initial, thumbnailSize: 128,
                                    viewZoom: zoom, fitRequest: 0, thumbnails: marqueeImages, assetURLs: [:],
-                                   badges: [:], operations: [], isActive: true)
+                                   operations: [], isActive: true)
             func send(_ type: NSEvent.EventType, at point: CGPoint) {
                 let event = NSEvent.mouseEvent(with: type, location: marqueeBoard.convert(point, to: nil),
                                               modifierFlags: modifiers, timestamp: 0, windowNumber: 0,
@@ -156,7 +156,7 @@ import QuickLookUI
             // selection, just as the SwiftUI binding does between gestures.
             marqueeBoard.configure(assets: marqueeAssets, selection: marqueeSelection, thumbnailSize: 128,
                                    viewZoom: zoom, fitRequest: 0, thumbnails: marqueeImages, assetURLs: [:],
-                                   badges: [:], operations: [], isActive: true)
+                                   operations: [], isActive: true)
         }
         let marqueeLayout = ProjectMaterialGridLayout(count: 4, viewportWidth: marqueeScroll.contentView.bounds.width,
                                                      thumbnailSize: 128)
@@ -227,7 +227,7 @@ import QuickLookUI
         func configurePreview(_ ids: Set<UUID>) {
             selection = ids
             board.configure(assets: previewAssets, selection: ids, thumbnailSize: 128, viewZoom: 1,
-                            fitRequest: 0, thumbnails: [:], assetURLs: urls, badges: [:],
+                            fitRequest: 0, thumbnails: [:], assetURLs: urls,
                             operations: [], isActive: true)
         }
         configurePreview([second.id])
@@ -306,7 +306,7 @@ import QuickLookUI
         func configureGrid(_ ids: Set<UUID>) {
             gridSelection = ids
             gridBoard.configure(assets: gridAssets, selection: ids, thumbnailSize: 128, viewZoom: 1,
-                                fitRequest: 0, thumbnails: [:], assetURLs: gridURLs, badges: [:],
+                                fitRequest: 0, thumbnails: [:], assetURLs: gridURLs,
                                 operations: [], isActive: true)
         }
         func prepareGrid(at index: Int) {
@@ -393,14 +393,14 @@ import QuickLookUI
                       "Key-up, number and space events do not enter arrow navigation")
         }
         gridBoard.configure(assets: gridAssets, selection: gridSelection, thumbnailSize: 128, viewZoom: 1,
-                            fitRequest: 0, thumbnails: [:], assetURLs: gridURLs, badges: [:],
+                            fitRequest: 0, thumbnails: [:], assetURLs: gridURLs,
                             operations: [], isActive: false)
         try check(!gridBoard.handlePreviewArrowKey(previewKey(125)) { routedIndex = $0 } && routedIndex == nil,
                   "An inactive material board never intercepts preview arrow events")
 
         gridBoard.isGroupRow = true
         gridBoard.configure(assets: [], selection: [], thumbnailSize: 128, viewZoom: 1,
-                            fitRequest: 0, thumbnails: [:], assetURLs: [:], badges: [:],
+                            fitRequest: 0, thumbnails: [:], assetURLs: [:],
                             operations: [], isActive: true)
         prepareGrid(at: 3)
         let groupPreviewIndex = gridBoard.preparedPreviewIndex

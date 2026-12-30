@@ -1,10 +1,44 @@
 import AppKit
+import SwiftUI
 import ImageIO
+
+// A background test process must opt into SwiftUI's active-app destructive button handling.
+@MainActor private final class CanvasTestApplication: NSApplication {
+    var testingToolbar = false
+    override var isActive: Bool { testingToolbar || super.isActive }
+}
 
 /// Supply eligibility for direct handler calls without ordering a window onscreen
 /// or changing the application's actual key window.
 @MainActor private final class CanvasInteractionTestWindow: NSWindow {
     override var isKeyWindow: Bool { true }
+    var canvasPointer: NSPoint?
+    override var mouseLocationOutsideOfEventStream: NSPoint {
+        canvasPointer ?? super.mouseLocationOutsideOfEventStream
+    }
+}
+
+/// Send input through this process's local event monitor only.
+private final class CanvasScrollEvent: NSEvent {
+    weak var target: NSWindow?
+    var point = CGPoint.zero
+    var precise = false
+    var continuous = false
+    var momentum = false
+    var pinch: CGFloat = 0
+    var modifiers: NSEvent.ModifierFlags = []
+    override var window: NSWindow? { target }
+    override var windowNumber: Int { target?.windowNumber ?? 0 }
+    override var type: NSEvent.EventType { pinch == 0 ? .scrollWheel : .magnify }
+    override var locationInWindow: NSPoint { point }
+    override var modifierFlags: NSEvent.ModifierFlags { modifiers }
+    override var scrollingDeltaX: CGFloat { 0 }
+    override var scrollingDeltaY: CGFloat { precise ? 10 : 1 }
+    override var hasPreciseScrollingDeltas: Bool { precise }
+    override var phase: NSEvent.Phase { continuous ? .changed : [] }
+    override var momentumPhase: NSEvent.Phase { momentum ? .changed : [] }
+    override var magnification: CGFloat { pinch }
+    override var timestamp: TimeInterval { ProcessInfo.processInfo.systemUptime }
 }
 
 @main struct CanvasRegressionTests {
@@ -14,6 +48,7 @@ import ImageIO
             guard condition() else { fatalError("FAIL: " + description) }
             checks += 1
         }
+        _ = CanvasTestApplication.shared
         let image = fixture()
         let assets = (0..<3).map { index in
             CanvasLoadedImage(url: URL(fileURLWithPath: "/tmp/photo-\(index).png"), image: image, preview: image)
@@ -122,6 +157,27 @@ import ImageIO
         check(Array(pngBytes.prefix(8)) == [137, 80, 78, 71, 13, 10, 26, 10], "PNG choice writes PNG bytes")
         check(Array(jpegBytes.prefix(2)) == [255, 216], "JPEG choice writes JPEG bytes")
         check(CanvasImageLoader.load(png)?.image.width == 200, "Exported PNG can be imported again")
+        let transparent = CanvasStore()
+        transparent.mutate { $0 = previewDoc }
+        transparent.clearBackground()
+        let clearSnapshot = CanvasRenderSnapshot(transparent.document)
+        try CanvasRenderer.export(clearSnapshot, width: 200, png: true, to: png)
+        try CanvasRenderer.export(clearSnapshot, width: 200, png: false, to: jpeg)
+        let clearBitmap = NSBitmapImageRep(data: try Data(contentsOf: png))!
+        let whiteBitmap = NSBitmapImageRep(data: try Data(contentsOf: jpeg))!
+        check(clearBitmap.colorAt(x: 15, y: 100)?.alphaComponent == 0
+              && clearBitmap.colorAt(x: 140, y: 100)?.alphaComponent == 1,
+              "PNG preserves actual uncovered transparency without baking in the checkerboard")
+        let matte = whiteBitmap.colorAt(x: 15, y: 100)!.usingColorSpace(.sRGB)!
+        check(matte.redComponent > 0.97 && matte.greenComponent > 0.97 && matte.blueComponent > 0.97
+              && matte.alphaComponent == 1, "JPEG flattens empty pixels onto white")
+        transparent.setBackground(CanvasColor(.green))
+        try CanvasRenderer.export(CanvasRenderSnapshot(transparent.document), width: 200, png: true, to: png)
+        let solidPixel = NSBitmapImageRep(data: try Data(contentsOf: png))!.colorAt(x: 15, y: 100)!.usingColorSpace(.sRGB)!
+        check(solidPixel.greenComponent > 0.9 && solidPixel.redComponent < 0.2 && solidPixel.blueComponent < 0.2
+              && solidPixel.alphaComponent == 1, "The selected instant fill reaches the exported file")
+        checks += try await testZoomDetail()
+        checks += try await testPhotoToolbar(image)
         checks += testWorkspace(image)
         checks += testLayerOrdering(image)
         checks += testLayersList(image)
@@ -131,6 +187,437 @@ import ImageIO
         checks += try await ProjectLibraryRegressionTests.run()
         checks += try await PaperLibraryRegressionTests.run()
         print("PASS: \(checks) canvas, crop, project, and paper library checks (layouts, history, layers, keyboard, rotation, crop geometry, native gestures, source quality, PNG/JPEG)")
+    }
+
+    @MainActor private static func testZoomDetail() async throws -> Int {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        var count = 0
+        func check(_ ok: Bool, _ message: String) {
+            if !ok { fatalError("Photo detail: " + message) }
+            count += 1
+        }
+        let width = 6000, height = 4000
+        let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+        for x in stride(from: 0, to: width, by: 2) { ctx.fill(CGRect(x: x, y: 0, width: 1, height: height)) }
+        try NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!.write(to: temp)
+        let batch = LongStitchImageBatch([temp])
+        let item = batch.items()[0]
+        let base = batch.images[0].image
+        let id = item.id
+        let full = CGRect(x: 0, y: 0, width: width, height: height)
+        check(base.width == 768 && item.image.size == full.size, "24MP image imports at preview cost")
+        let edit = try await item.forEditing()
+        check(edit.image.cgImage(forProposedRect: nil, context: nil, hints: nil)?.width == width,
+              "Crop editor uses full pixels")
+        func request(_ frame: CGRect, _ clip: CGRect, _ scale: CGFloat) -> DetailRequest? {
+            DetailRequest(url: temp, revision: item.source!.revision, token: id, base: base,
+                          frame: frame, visible: clip, scale: scale)
+        }
+        let small = CGRect(x: 0, y: 0, width: 600, height: 400)
+        check(request(small, small, 1) == nil && request(small, small, 2)?.limit == 1280,
+              "Retina demand is based on physical pixels")
+        check(request(full, full.offsetBy(dx: 7000, dy: 0), 2) == nil, "Skip offscreen photos")
+        let visible = CGRect(x: 2000, y: 1000, width: 1200, height: 900)
+        let plan = request(full, visible, 1)!
+        let tile = await DetailDecoder.shared.tile(plan)!
+        check(tile.rect(in: full).contains(visible) && tile.image.width < 1400 && tile.image.width > 1200,
+              "Retain visible original pixels and guard band")
+        func sharp(_ image: CGImage) -> Bool {
+            let rep = NSBitmapImageRep(cgImage: image)
+            let a = rep.colorAt(x: 10, y: 10)!.usingColorSpace(.sRGB)!.redComponent
+            let b = rep.colorAt(x: 11, y: 10)!.usingColorSpace(.sRGB)!.redComponent
+            return abs(a-b) > 0.85
+        }
+        check(sharp(tile.image) && !sharp(base), "Resolve single pixel alternating bars at 1:1")
+        let zoom = request(full, visible, 3)!
+        let zoomed = await DetailDecoder.shared.tile(zoom)!
+        check(sharp(zoomed.image) && zoomed.image.width < tile.image.width, "No upsampling beyond source")
+        let jobs = (0..<24).map { index in
+            let next = request(full, visible.offsetBy(dx: CGFloat(2 * index), dy: 0), 1)!
+            return Task { try? await Task.sleep(for: .milliseconds(200)); return await DetailDecoder.shared.tile(next) }
+        }
+        jobs.dropLast().forEach { $0.cancel() }
+        for job in jobs.dropLast() { check(await job.value == nil, "Stale zoom work cancelled") }
+        check(await jobs.last!.value != nil, "Last zoom wins")
+        let store = CanvasStore()
+        let loaded = CanvasImageLoader.loadPhoto(temp)!
+        store.addLoadedImages([loaded], as: .photo)
+        var document = store.document
+        document.size = full.size
+        document.layers[0].center = CGPoint(x: full.midX, y: full.midY)
+        document.layers[0].size = full.size
+        let snapshot = CanvasRenderSnapshot(document)
+        store.mutate { $0 = document }
+        store.selectedID = nil
+        let box = CGRect(x: 0, y: 0, width: 700, height: 500)
+        let window = CanvasInteractionTestWindow(contentRect: box, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        defer { window.close() }
+        let view = CanvasWorkspaceView(frame: box)
+        view.store = store
+        window.contentView = view
+        window.orderBack(nil)
+        view.synchronizeDocument()
+        func contrast(_ view: NSView) -> CGFloat {
+            view.layoutSubtreeIfNeeded()
+            let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let row = (0..<30).map {
+                bitmap.colorAt(x: bitmap.pixelsWide / 2 + $0, y: bitmap.pixelsHigh / 2)!.usingColorSpace(.sRGB)!.redComponent
+            }
+            return row.max()! - row.min()!
+        }
+        let gesture = CanvasScrollEvent()
+        gesture.target = window
+        gesture.point = CGPoint(x: box.midX, y: box.midY)
+        gesture.pinch = 10 / window.backingScaleFactor - 1
+        view.magnify(with: gesture)
+        let before = contrast(view)
+        var after = before
+        for _ in 0..<50 where after < 0.8 {
+            try await Task.sleep(for: .milliseconds(80))
+            after = contrast(view)
+        }
+        check(before < 0.3 && after > 0.8, "Free canvas becomes sharp after settling (\(before), \(after))")
+        view.resetViewport()
+        check(contrast(view) < 0.3, "Zooming back out drops detail")
+        let scaled = full.applying(.init(scaleX: 1 / window.backingScaleFactor, y: 1 / window.backingScaleFactor))
+        let local = scaled.offsetBy(dx: (box.width - scaled.width) / 2, dy: (box.height - scaled.height) / 2)
+        let hosted = NSHostingView(rootView:
+            AdaptivePhoto(base: base, url: temp, revision: item.source?.revision, token: id, frame: local, visible: box)
+                .frame(width: box.width, height: box.height).clipped())
+        window.contentView = hosted
+        var swiftContrast: CGFloat = 0
+        for _ in 0..<50 where swiftContrast < 0.8 {
+            try await Task.sleep(for: .milliseconds(80))
+            swiftContrast = contrast(hosted)
+        }
+        check(swiftContrast > 0.8, "SwiftUI grid/long detail visible at native scale (\(swiftContrast))")
+        check(sharp(try CanvasRenderer.makeImage(snapshot, width: width)), "Canvas export ignores low preview")
+        var options = LongStitchSettings(exportPixels: "4000")
+        options.applyMarginMode(.off)
+        let layout = LongStitchLayout(aspects: [item.displayAspect], settings: options)
+        let rendered = try LongStitchRenderer.render(images: [item.image], layout: layout, settings: options,
+                                                      watermarks: [:], sources: [item.source])
+        check(sharp(rendered.cgImage(forProposedRect: nil, context: nil, hints: nil)!), "Long export resolves original detail")
+        try Data([1]).write(to: temp, options: .atomic)
+        check(await DetailDecoder.shared.tile(plan) == nil, "Ignore changed source during preview")
+        do { _ = try CanvasRenderer.makeImage(snapshot, width: 300); fatalError("Changed source exported") }
+        catch ExportFileError.changedSource { count += 1 }
+        do { _ = try LongStitchRenderer.render(images: [item.image], layout: layout, settings: options,
+                                                watermarks: [:], sources: [item.source]); fatalError("Changed source exported") }
+        catch ExportFileError.changedSource { count += 1 }
+        return count
+    }
+
+    @MainActor private static func testPhotoToolbar(_ image: CGImage) async throws -> Int {
+        var checks = 0
+        func check(_ condition: Bool, _ message: String) {
+            guard condition else { fatalError("FAIL: " + message) }
+            checks += 1
+        }
+
+        let app = NSApp as! CanvasTestApplication
+        app.testingToolbar = true
+        defer { app.testingToolbar = false }
+        let domain = "photo-toolbar-" + UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let defaults = UserDefaults(suiteName: domain)!
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let urls = ["first", "second", "replacement"].map { directory.appendingPathComponent($0 + ".png") }
+        let bytes = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
+        for url in urls { try bytes.write(to: url) }
+        defaults.set(true, forKey: LongStitchPreferences.migrationKey)
+        defaults.set(true, forKey: "longStitchPanHintSeen.v1")
+        let preferences = LongStitchPreferences(defaults: defaults,
+            library: WatermarkLibraryStore(directoryURL: directory.appendingPathComponent("marks")))
+        let bridge = ProjectEditorBridge()
+        var picked: [URL] = []
+        let editor = LongStitchView(chooseReplacement: { url in
+            picked.append(url)
+            return picked.count == 2 ? urls[2] : nil
+        }, preferences: preferences)
+            .environmentObject(bridge).environmentObject(ProjectLibraryStore(temporarySession: true))
+            .defaultAppStorage(defaults)
+        let host = NSHostingView(rootView: editor)
+        let window = CanvasInteractionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 1200, height: 820),
+                                                 styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.close() }
+
+        func settle(until ready: () -> Bool = { true }) async {
+            for _ in 0..<150 {
+                host.layoutSubtreeIfNeeded()
+                try? await Task.sleep(for: .milliseconds(15))
+                if ready() { break }
+            }
+        }
+        func views<T: NSView>(_ type: T.Type, in root: NSView) -> [T] {
+            root.subviews.flatMap { child in
+                ((child as? T).map { [$0] } ?? []) + views(type, in: child)
+            }
+        }
+        func center(_ view: NSView) -> CGPoint {
+            view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        }
+        func buttons() -> [ToolbarHintAnchor] {
+            views(ToolbarHintAnchor.self, in: host).sorted { center($0).x < center($1).x }
+        }
+        func click(_ point: CGPoint) async {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+                // Route through the local canvas monitor, not just the SwiftUI button.
+                NSApp.sendEvent(event)
+                await settle()
+            }
+        }
+
+        await settle()
+        check(bridge.send(operation: .longStitch, urls: Array(urls.prefix(2))), "Import toolbar fixtures")
+        guard let scroll = views(NSScrollView.self, in: host).first(where: { $0.documentView is LongStitchDocumentView }),
+              let doc = scroll.documentView else { fatalError("Missing long stitch viewport") }
+        await settle { bridge.status(for: .longStitch).count == 2 && scroll.magnification < 1 }
+        let clip = scroll.contentView
+        let fit = scroll.magnification
+        let middle = center(clip)
+        window.canvasPointer = middle
+        let anchor = CGPoint(x: doc.bounds.midX, y: doc.bounds.midY)
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint, _ flags: NSEvent.ModifierFlags = []) {
+            NSApp.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!)
+        }
+        func key(_ char: String, _ code: UInt16, _ type: NSEvent.EventType) {
+            NSApp.sendEvent(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: char, charactersIgnoringModifiers: char, isARepeat: false, keyCode: code)!)
+        }
+        func wheel(precise: Bool = false, trackpad: Bool = false, momentum: Bool = false,
+                   pinch: CGFloat = 0, flags: NSEvent.ModifierFlags = []) {
+            let event = CanvasScrollEvent()
+            event.target = window
+            event.point = CGPoint(x: middle.x + 40, y: middle.y - 50)
+            event.precise = precise || trackpad || momentum
+            event.continuous = trackpad
+            event.momentum = momentum
+            event.pinch = pinch
+            event.modifiers = flags
+            NSApp.sendEvent(event)
+        }
+        // In zoom mode a wheel tick must not interrupt a drag. In pan mode
+        // right + wheel intentionally takes over the drag to zoom instead.
+        preferences.settings.wheelBehavior = .zoom
+        for scale in [fit, 1.4] {
+            for shortcut in [nil, .space, .option, .command, .control] as [LongStitchPanKey?] {
+                preferences.settings.panMode = shortcut == nil ? .rightMouse : .keyboard
+                preferences.settings.panKey = shortcut ?? .space
+                LongStitchViewportNavigation.setScale(scale, in: scroll, anchor: anchor)
+                await settle()
+                let flags = shortcut?.modifierFlags ?? []
+                let before = center(doc)
+                if shortcut == .space { key(" ", 49, .keyDown) }
+                mouse(shortcut == nil ? .rightMouseDown : .leftMouseDown, middle, flags)
+                if shortcut == nil {
+                    mouse(.rightMouseDragged, CGPoint(x: middle.x + 2, y: middle.y - 2))
+                    check(center(doc) == before, "Right-click jitter keeps the long stitch still")
+                }
+                let end = CGPoint(x: middle.x + 45, y: middle.y - 36)
+                mouse(shortcut == nil ? .rightMouseDragged : .leftMouseDragged, end, flags)
+                let moved = center(doc)
+                check(abs(moved.x - before.x - 45) < 1 && abs(moved.y - before.y + 36) < 1,
+                      "Pan follows the pointer at fit and when zoomed in")
+                wheel()
+                check(scroll.magnification == scale, "Wheel cannot interrupt an active pan")
+                if shortcut == .space {
+                    key(" ", 49, .keyUp)
+                    mouse(.leftMouseDragged, middle)
+                    check(center(doc) == moved, "Releasing Space stops panning before mouse-up")
+                }
+                mouse(shortcut == nil ? .rightMouseUp : .leftMouseUp, end, flags)
+            }
+        }
+        preferences.restoreInteractionDefaults()
+        await settle()
+        key("q", 12, .keyDown)
+        check(abs(scroll.magnification - fit) < 0.001 && hypot(center(doc).x - middle.x, center(doc).y - middle.y) < 1,
+              "Q fits and recenters the stitch")
+        let initialOrigin = clip.bounds.origin
+        wheel()
+        check(clip.bounds.origin != initialOrigin && abs(scroll.magnification - fit) < 0.001,
+              "After reset a plain wheel pans a stitch without zooming")
+        mouse(.rightMouseDown, middle)
+        wheel()
+        mouse(.rightMouseUp, middle)
+        let larger = scroll.magnification
+        check(larger > fit, "Right + wheel zooms under the default stitch settings")
+        preferences.settings.wheelBehavior = .zoom
+        await settle()
+        wheel(precise: true)
+        let initial = scroll.magnification
+        check(initial > larger, "Precise mouse without a gesture phase still uses wheel settings")
+        let position = clip.bounds.origin
+        wheel(trackpad: true)
+        check(clip.bounds.origin != position && scroll.magnification == initial, "Default trackpad pans")
+        preferences.settings.wheelBehavior = .pan
+        preferences.settings.gestureBehavior = .zoom
+        preferences.settings.reverseZoom = true
+        await settle()
+        let current = clip.bounds.origin
+        wheel(flags: .option)
+        check(clip.bounds.origin != current && scroll.magnification == initial, "Option does not override wheel pan")
+        wheel(trackpad: true)
+        let reversed = scroll.magnification
+        check(reversed < initial, "Trackpad obeys the selected reverse direction")
+        wheel(momentum: true)
+        let smaller = scroll.magnification
+        check(smaller < reversed, "Momentum follows the gesture settings")
+        wheel(pinch: 0.12)
+        check(scroll.magnification > smaller, "Pinch is independent of scroll direction")
+        preferences.settings.gestureBehavior = .pan
+        preferences.settings.zoomSensitivity = 1.75
+        let pointer = CGPoint(x: middle.x + 40, y: middle.y - 50)
+        for mode in [DragPanMode.rightMouse, .keyboard] {
+            preferences.settings.panMode = mode
+            preferences.settings.reverseZoom = mode == .keyboard
+            await settle()
+            key("q", 12, .keyDown)
+            let start = doc.convert(pointer, from: nil)
+            let initialScale = scroll.magnification
+            mouse(.rightMouseDown, pointer)
+            wheel(trackpad: true)
+            wheel(momentum: true)
+            check(scroll.magnification == initialScale, "Holding right does not convert gesture events to wheel zoom")
+            wheel()
+            let sign: CGFloat = mode == .keyboard ? -1 : 1
+            let expected = initialScale * exp(sign * 0.08 * 1.75)
+            check(abs(scroll.magnification - expected) < 0.0001, "Right-wheel honors sensitivity and direction")
+            wheel(precise: true)
+            let after = doc.convert(pointer, from: nil)
+            let magnified = scroll.magnification
+            check(abs(magnified - expected * exp(sign * 0.08 * 1.75)) < 0.0001 &&
+                  hypot(start.x - after.x, start.y - after.y) < 0.1,
+                  "Repeated precise wheel zoom stays centered at the pointer")
+            let zoomOrigin = clip.bounds.origin
+            mouse(.rightMouseDragged, middle)
+            check(clip.bounds.origin == zoomOrigin, "A drag after a wheel tick cannot jump back to an old origin")
+            mouse(.rightMouseUp, CGPoint(x: -10, y: -20))
+            wheel()
+            check(scroll.magnification == magnified && clip.bounds.origin != zoomOrigin,
+                  "Releasing even outside the canvas restores normal panning")
+            let prior = clip.bounds.origin
+            mouse(.rightMouseDown, middle)
+            mouse(.rightMouseDragged, pointer)
+            mouse(.rightMouseUp, pointer)
+            check((clip.bounds.origin != prior) == (mode == .rightMouse),
+                  "A fresh right drag only moves the canvas in right-drag mode")
+            mouse(.rightMouseDown, middle)
+            NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+            wheel()
+            check(scroll.magnification == magnified, "Focus loss cancels a held right button")
+        }
+        preferences.restoreInteractionDefaults()
+        key("q", 12, .keyDown)
+        window.canvasPointer = nil
+        await settle()
+        let acceptedMovesBeforeSelection = window.acceptsMouseMovedEvents
+        await click(doc.convert(CGPoint(x: doc.bounds.midX, y: doc.bounds.height / 4), to: nil))
+        await settle { buttons().count == 3 }
+        let titles = ["裁剪图片或添加水印", "切换图片", "从拼图中删除图片"]
+        let anchors = buttons()
+        check(anchors.compactMap(\.hint) == titles, "All selected-photo actions have a hint")
+        check(window.acceptsMouseMovedEvents, "The selected photo can receive pointer movement")
+        func panels() -> [ToolbarHintPanel] {
+            (window.childWindows ?? []).compactMap { $0 as? ToolbarHintPanel }
+        }
+        func move(_ point: CGPoint, expected: String?) {
+            // Use the same event route for a continuous sweep as for a direct jump.
+            let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 0, pressure: 0)!
+            NSApp.sendEvent(event)
+            let shown = panels()
+            guard let expected else {
+                check(shown.isEmpty, "Leaving the controls dismisses the hint")
+                return
+            }
+            check(shown.count == 1 && shown[0].isVisible && shown[0].label.stringValue == expected,
+                  "Moving to a button displays its own hint: " + expected)
+            check(shown[0].ignoresMouseEvents && !shown[0].isKeyWindow, "The hint passes clicks through")
+            check(!shown[0].frame.contains(window.convertPoint(toScreen: point)), "The hint stays off the button")
+        }
+
+        let initialButton = center(anchors[1])
+        for index in [0, 1, 2, 1, 0, 2, 2] {
+            move(center(anchors[index]), expected: titles[index])
+        }
+        // A delayed exit from the previous control must not dismiss the new hint.
+        let exit = NSEvent.enterExitEvent(with: .mouseExited, location: center(anchors[0]), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 1, trackingNumber: 1, userData: nil)!
+        NSApp.sendEvent(exit)
+        check(panels().first?.label.stringValue == titles[2], "An unrelated exit preserves the latest hint")
+        move(CGPoint(x: initialButton.x, y: initialButton.y + 50), expected: nil)
+        move(center(anchors[2]), expected: titles[2])
+        move(CGPoint(x: (initialButton.x + center(anchors[2]).x) / 2, y: initialButton.y), expected: nil)
+        move(initialButton, expected: titles[1])
+        check(doc.convert(initialButton, from: nil).y > doc.bounds.midY, "The toolbar overlaps the second photo")
+        await click(initialButton)
+        check(panels().isEmpty, "A click dismisses the hint")
+        check(picked == [urls[0]], "Replacing targets the first photo even when the toolbar overlaps the second")
+        move(center(buttons()[1]), expected: titles[1])
+        await click(center(buttons()[1]))
+        await settle { !bridge.status(for: .longStitch).isBusy && buttons().count == 3 }
+        check(picked == [urls[0], urls[0]], "Cancelling preserves the original selection")
+        check(buttons().count == 3, "The replacement is selected")
+        let previousZoom = scroll.magnification
+        LongStitchViewportNavigation.setScale(previousZoom * 0.65, in: scroll,
+            anchor: CGPoint(x: doc.bounds.midX, y: doc.bounds.midY))
+        await settle { buttons().count == 3 && abs(center(buttons()[1]).y - initialButton.y) > 30 }
+        check(buttons().count == 3 && abs(center(buttons()[1]).y - initialButton.y) > 30, "Zoom repositions the toolbar")
+        move(initialButton, expected: nil)
+        move(center(buttons()[1]), expected: titles[1])
+        await click(center(buttons()[1]))
+        check(picked.last == urls[2], "The moved toolbar targets the replacement photo")
+        let deletePoint = center(buttons()[2])
+        move(deletePoint, expected: titles[2])
+        await click(deletePoint)
+        await settle { bridge.status(for: .longStitch).count == 1 && buttons().isEmpty }
+        check(bridge.status(for: .longStitch).count == 1 && buttons().isEmpty, "Delete removes just one photo")
+        move(deletePoint, expected: nil)
+        check(window.acceptsMouseMovedEvents == acceptedMovesBeforeSelection, "Removing the toolbar restores window settings")
+        check(try urls.allSatisfy { try Data(contentsOf: $0) == bytes }, "Editing leaves the original files intact")
+        await click(center(doc))
+        await settle { buttons().count == 3 }
+        check(buttons().count == 3, "The remaining photo can be selected")
+        let cropPoint = center(buttons()[0])
+        check(!doc.bounds.contains(doc.convert(cropPoint, from: nil)), "The crop button is over the empty background")
+        move(cropPoint, expected: titles[0])
+        await click(cropPoint)
+        await settle { window.attachedSheet?.contentView.map { !views(CropCanvasView.self, in: $0).isEmpty } == true }
+        guard let sheet = window.attachedSheet, let content = sheet.contentView else { fatalError("Missing crop editor") }
+        check(panels().isEmpty, "The crop sheet opens without a leftover hint")
+        move(cropPoint, expected: nil)
+        let crop = views(CropCanvasView.self, in: content).first
+        check(crop?.store?.item.url == urls[1], "Crop and watermark editor opens for the remaining photo")
+        window.endSheet(sheet)
+        return checks
     }
 
     @MainActor private static func testWorkspace(_ image: CGImage) -> Int {
@@ -143,6 +630,7 @@ import ImageIO
         store.mutate { $0.layers = [layer] }
         let view = CanvasWorkspaceView(frame: CGRect(x: 0, y: 0, width: 1000, height: 800))
         let window = CanvasInteractionTestWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         window.contentView = view; view.store = store
         view.snapshot = CanvasRenderSnapshot(store.document, preview: true)
         let scale: CGFloat = 1.125
@@ -279,6 +767,7 @@ import ImageIO
         store.mutate { $0.layers = layers }
         let table = CanvasLayersTableView(frame: NSRect(x: 0, y: 0, width: 260, height: 180))
         let window = NSWindow(contentRect: table.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         window.contentView = table
         table.store = store
         table.refresh()

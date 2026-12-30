@@ -178,10 +178,12 @@ nonisolated private struct GridCollageCachedEdit {
         clampAllTransforms()
     }
     func resetStyleToDefaults() {
-        var defaults = CollageStyle()
-        defaults.backgroundImage = state.style.backgroundImage
-        defaults.backgroundImageURL = state.style.backgroundImageURL
-        setStyle(defaults)
+        let defaults = CollageStyle()
+        var style = state.style
+        style.gap = defaults.gap
+        style.padding = defaults.padding
+        style.borderRadius = defaults.borderRadius
+        setStyle(style)
         status = "已恢复默认画布样式"
     }
     func resetTransform(for slotID: String) {
@@ -236,18 +238,16 @@ nonisolated private struct GridCollageCachedEdit {
 
     func importPhotos(into slotID: String? = nil) {
         guard !isLoading else { return }
-        let panel = NSOpenPanel()
+        let panel = AppFilePanels.open(title: "导入拼图照片", prompt: "导入图片")
         panel.allowedContentTypes = [.image]; panel.allowsMultipleSelection = true
         panel.canChooseFiles = true; panel.canChooseDirectories = false
-        panel.prompt = "导入图片"
         if panel.runModal() == .OK { importURLs(panel.urls, into: slotID) }
     }
     func replacePhoto(for slotID: String) {
         guard !isLoading, state.slots[slotID] != nil else { return }
-        let panel = NSOpenPanel()
+        let panel = AppFilePanels.open(title: "替换照片", prompt: "替换照片")
         panel.allowedContentTypes = [.image]; panel.allowsMultipleSelection = false
         panel.canChooseFiles = true; panel.canChooseDirectories = false
-        panel.prompt = "替换照片"
         if panel.runModal() == .OK, let url = panel.url { replacePhoto(url, for: slotID) }
     }
     func replacePhoto(_ url: URL, for slotID: String) {
@@ -268,10 +268,12 @@ nonisolated private struct GridCollageCachedEdit {
         let sourceURL = originalURL(for: slot)
         let recipe = slot.editRecipe
         let input = try await Task.detached(priority: .userInitiated) {
+            try slot.sourceRevision?.validate(sourceURL)
             let original: CGImage
             if let image = slot.image { original = image }
             else if let image = Self.loadImage(sourceURL, maximum: nil) { original = image }
             else { throw GridCollageEditingError.cannotReadSource(sourceURL.lastPathComponent) }
+            try slot.sourceRevision?.validate(sourceURL)
             let watermarks = try (recipe?.watermarks ?? []).map { saved -> GridCollageWatermarkPixels in
                 guard let image = Self.loadImage(saved.imageURL, maximum: nil) else {
                     throw GridCollageEditingError.cannotReadSource(saved.imageURL.lastPathComponent)
@@ -350,7 +352,8 @@ nonisolated private struct GridCollageCachedEdit {
         }
     }
 
-    func importURLs(_ urls: [URL], into slotID: String? = nil, projectMode: ProjectImportMode? = nil) {
+    func importURLs(_ urls: [URL], into slotID: String? = nil, projectMode: ProjectImportMode? = nil,
+                    matchEmptyGrid: Bool = false) {
         guard !isLoading, !urls.isEmpty else { return }
         let existing = projectMode == .replace ? 0 : photoCount
         let replacing = projectMode == .replace ? 0 : (slotID.flatMap { state.slots[$0] }?.hasImage == true ? 1 : 0)
@@ -377,7 +380,13 @@ nonisolated private struct GridCollageCachedEdit {
                 for id in self.state.rootNode.slotIDs { self.state.slots[id] = CollageSlot(id: id) }
                 self.state.selectedSlotId = nil
             }
-            self.addLoadedPreviews(successes, into: slotID)
+            // Only after the entire material batch decoded successfully can an empty
+            // canvas be resized. Keep a populated layout and fill its holes first.
+            if matchEmptyGrid, self.photoCount == 0, self.slotCount != successes.count,
+               let template = self.preferredTemplate(for: successes.count) {
+                self.applyTemplate(template)
+            }
+            self.installPreviews(successes, into: slotID)
             self.isLoading = false; self.pendingStatus = nil
             if !failures.isEmpty {
                 self.status = "已导入 \(successes.count) 张；读取失败：\(failures.joined(separator: "、"))"
@@ -387,12 +396,12 @@ nonisolated private struct GridCollageCachedEdit {
     func importDroppedURLs(_ urls: [URL], into slotID: String? = nil) { importURLs(urls, into: slotID) }
     func importBackgroundImage() {
         guard !isLoading else { return }
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.image]
+        let panel = AppFilePanels.open(title: "选择背景图片", prompt: "选择背景")
+        panel.allowedContentTypes = [.image]
         panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        panel.prompt = "选择背景图片"
         if panel.runModal() == .OK, let url = panel.url { setBackgroundImage(url) }
     }
-    func setBackgroundImage(_ url: URL) {
+    func setBackgroundImage(_ url: URL, onSuccess: (() -> Void)? = nil) {
         guard !isLoading else { return }
         let generation = UUID(); importGeneration = generation
         isLoading = true; pendingStatus = "正在读取背景…"
@@ -401,15 +410,29 @@ nonisolated private struct GridCollageCachedEdit {
             guard let self, self.importGeneration == generation else { return }
             self.isLoading = false; self.pendingStatus = nil
             guard let image else { self.status = "无法读取背景：\(url.lastPathComponent)"; return }
-            self.state.style.backgroundImage = image; self.state.style.backgroundImageURL = url
+            var style = self.state.style
+            style.setPaper(color: .white, image: image.pixels, url: url, revision: image.revision)
+            self.state.style = style
             self.status = "已设置背景图片"
+            onSuccess?()
         }
     }
-    func clearBackgroundImage() { state.style.backgroundImage = nil; state.style.backgroundImageURL = nil }
+    func setPlainPaper(_ color: CollageColor?) {
+        guard !isLoading, !isExporting else { return }
+        let newColor = color ?? .clear
+        guard state.style.paperKind == .library || state.style.backgroundColor != newColor else { return }
+        state.style.setPaper(color: newColor)
+        status = color == nil ? "已取消背景" : "已应用纯色纸张"
+    }
 
     /// Useful for non-file inputs and model tests; decoded previews are bounded
     /// while original URLs remain available for full-resolution export.
     func addLoadedPreviews(_ images: [(URL, CGImage)], into slotID: String? = nil) {
+        installPreviews(images.map { ($0.0, LoadedPreview(pixels: $0.1, revision: SourceFileRevision($0.0))) },
+                        into: slotID)
+    }
+
+    private func installPreviews(_ images: [(URL, LoadedPreview)], into slotID: String?) {
         guard !images.isEmpty else { return }
         let replacing = slotID.flatMap { state.slots[$0] }?.hasImage == true ? 1 : 0
         guard photoCount - replacing + images.count <= GridCollageTemplates.maximumPhotoCount else {
@@ -430,7 +453,8 @@ nonisolated private struct GridCollageCachedEdit {
         if let slotID, state.slots[slotID] != nil { available.removeAll { $0 == slotID }; available.insert(slotID, at: 0) }
         for ((url, image), id) in zip(images, available) {
             var slot = CollageSlot(id: id)
-            slot.imageURL = url; slot.previewImage = image
+            slot.imageURL = url; slot.previewImage = image.pixels
+            slot.sourceRevision = image.revision
             state.slots[id] = slot
         }
         if let first = available.first { state.selectedSlotId = first }
@@ -503,8 +527,16 @@ nonisolated private struct GridCollageCachedEdit {
     private func finiteClamp(_ value: CGFloat, _ range: ClosedRange<CGFloat>) -> CGFloat {
         min(range.upperBound, max(range.lowerBound, value.isFinite ? value : range.lowerBound))
     }
-    nonisolated private static func loadPreview(_ url: URL, maximum: Int) -> CGImage? {
-        loadImage(url, maximum: maximum)
+    nonisolated private struct LoadedPreview {
+        let pixels: CGImage
+        let revision: SourceFileRevision?
+    }
+
+    nonisolated private static func loadPreview(_ url: URL, maximum: Int) -> LoadedPreview? {
+        guard let revision = SourceFileRevision(url),
+              let image = loadImage(url, maximum: maximum),
+              revision == SourceFileRevision(url) else { return nil }
+        return LoadedPreview(pixels: image, revision: revision)
     }
     nonisolated private static func loadImage(_ url: URL, maximum: Int?) -> CGImage? {
         let accessed = url.startAccessingSecurityScopedResource()

@@ -28,11 +28,11 @@ nonisolated enum GridCollageExportError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidSize:
-            return "导出宽度需为 200 至 16384 像素。"
+            return "导出像素需为 200 至 16384 的整数。"
         case .tooLarge:
-            return "拼图超过 6400 万像素或单边 16384 像素，请减小导出宽度。"
+            return "拼图超过 6400 万像素或单边 16384 像素，请减小导出像素。"
         case .renderFailed:
-            return "无法分配拼图导出所需的内存，请减小导出宽度。"
+            return "无法分配拼图导出所需的内存，请减小导出像素。"
         case .encodeFailed:
             return "无法生成图片文件，请重试。"
         case .fileExists:
@@ -52,8 +52,6 @@ nonisolated enum GridCollageExportError: LocalizedError {
 /// use the same slot rectangles and image transforms.
 nonisolated enum GridCollageRenderer {
     static let logicalCanvasWidth: CGFloat = 1000
-    static let maximumDimension = 16_384
-    static let maximumPixelCount: Int64 = 64_000_000
 
     /// Draws a collage in logical canvas coordinates (width 1,000), with the
     /// origin at the upper-left. As with CanvasRenderer, callers drawing into a
@@ -70,6 +68,17 @@ nonisolated enum GridCollageRenderer {
     static func makeImage(state: CollageState, width: Int,
                           usePreviewImages: Bool = false) throws -> CGImage {
         let size = try outputSize(for: state, width: width)
+        return try makeImage(state: state, outputSize: size, usePreviewImages: usePreviewImages)
+    }
+
+    static func makeImage(state: CollageState, pixels: Int, edge: ExportEdge,
+                          usePreviewImages: Bool = false) throws -> CGImage {
+        let size = try outputSize(for: state, pixels: pixels, edge: edge)
+        return try makeImage(state: state, outputSize: size, usePreviewImages: usePreviewImages)
+    }
+
+    private static func makeImage(state: CollageState, outputSize size: CGSize,
+                                  usePreviewImages: Bool) throws -> CGImage {
         guard let context = makeContext(width: Int(size.width), height: Int(size.height)) else {
             throw GridCollageExportError.renderFailed
         }
@@ -87,6 +96,20 @@ nonisolated enum GridCollageRenderer {
     static func export(state: CollageState, width: Int,
                        format: GridCollageExportFormat = .jpeg, to url: URL) throws {
         let size = try outputSize(for: state, width: width)
+        try export(state: state, outputSize: size, format: format, to: url)
+    }
+
+    static func export(state: CollageState, pixels: Int, edge: ExportEdge,
+                       format: GridCollageExportFormat = .jpeg, to url: URL) throws {
+        let size = try outputSize(for: state, pixels: pixels, edge: edge)
+        try export(state: state, outputSize: size, format: format, to: url)
+    }
+
+    private static func export(state: CollageState, outputSize size: CGSize,
+                               format: GridCollageExportFormat, to url: URL) throws {
+        var inputs = state.orderedSlots.flatMap { [$0.imageURL, $0.editedImageURL].compactMap { $0 } }
+        if let paper = state.style.backgroundImageURL { inputs.append(paper) }
+        try ExportFileSafety.validate(destination: url, inputs: inputs)
         guard let context = makeContext(width: Int(size.width), height: Int(size.height)) else {
             throw GridCollageExportError.renderFailed
         }
@@ -109,18 +132,17 @@ nonisolated enum GridCollageRenderer {
     }
 
     static func outputSize(for state: CollageState, width: Int) throws -> CGSize {
-        let logicalSize = state.logicalSize
-        guard (200...maximumDimension).contains(width),
-              logicalSize.width.isFinite, logicalSize.height.isFinite,
-              logicalSize.width > 0, logicalSize.height > 0 else {
-            throw GridCollageExportError.invalidSize
-        }
-        let height = (CGFloat(width) * logicalSize.height / logicalSize.width).rounded()
-        guard height >= 1, height <= CGFloat(maximumDimension),
-              Int64(width) * Int64(height) <= maximumPixelCount else {
-            throw GridCollageExportError.tooLarge
-        }
-        return CGSize(width: CGFloat(width), height: height)
+        try checkedOutputSize { try ExportSizing.outputSize(for: state.logicalSize, width: width) }
+    }
+
+    static func outputSize(for state: CollageState, pixels: Int, edge: ExportEdge) throws -> CGSize {
+        try checkedOutputSize { try ExportSizing.outputSize(for: state.logicalSize, pixels: pixels, edge: edge) }
+    }
+
+    private static func checkedOutputSize(_ calculate: () throws -> CGSize) throws -> CGSize {
+        do { return try calculate() }
+        catch ExportSizingError.invalidSize { throw GridCollageExportError.invalidSize }
+        catch ExportSizingError.tooLarge { throw GridCollageExportError.tooLarge }
     }
 
     private static func draw(_ state: CollageState, in context: CGContext,
@@ -143,7 +165,7 @@ nonisolated enum GridCollageRenderer {
         try autoreleasepool {
             let background: CGImage?
             if !usePreviewImages, let url = state.style.backgroundImageURL {
-                background = try loadOriginal(at: url)
+                background = try loadOriginal(at: url, revision: state.style.backgroundRevision)
             } else {
                 background = state.style.backgroundImage
             }
@@ -172,7 +194,7 @@ nonisolated enum GridCollageRenderer {
                 if usePreviewImages {
                     image = slot.previewImage ?? slot.image
                 } else if let url = slot.editedImageURL ?? slot.imageURL {
-                    image = try loadOriginal(at: url)
+                    image = try loadOriginal(at: url, revision: slot.editedImageURL == nil ? slot.sourceRevision : nil)
                 } else {
                     image = slot.image
                 }
@@ -214,7 +236,8 @@ nonisolated enum GridCollageRenderer {
 
     /// ImageIO applies EXIF orientation exactly once, matching the loader used
     /// by the rest of AoiStitcher. Decode at source resolution, never at UI resolution.
-    private static func loadOriginal(at url: URL) throws -> CGImage {
+    private static func loadOriginal(at url: URL, revision: SourceFileRevision?) throws -> CGImage {
+        try revision?.validate(url)
         guard let source = CGImageSourceCreateWithURL(url as CFURL,
                                                      [kCGImageSourceShouldCache: false] as CFDictionary),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -235,6 +258,7 @@ nonisolated enum GridCollageRenderer {
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw GridCollageExportError.cannotReadSource(url.lastPathComponent)
         }
+        try revision?.validate(url)
         return image
     }
 

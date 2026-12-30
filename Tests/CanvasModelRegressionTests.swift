@@ -4,7 +4,7 @@ import Combine
 /// Data-only coverage for the native viewport's one-shot transform commit.
 /// Does not create an application, window or view.
 @main struct CanvasModelRegressionTests {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         var checks = 0
         func check(_ value: @autoclosure () -> Bool, _ name: String) {
             precondition(value(), name)
@@ -62,6 +62,20 @@ import Combine
         let index = 100 * image.bytesPerRow + 20 * 4
         check(bytes[index] > 200 && bytes[index + 1] < 50, "Partially visible rotated layer remains rendered")
 
+        let landscape = CanvasRenderSnapshot(CanvasDocument(size: CGSize(width: 800, height: 600)))
+        let landscapeShort = try CanvasRenderer.outputSize(for: landscape, pixels: 2560, edge: .short)
+        let landscapeLong = try CanvasRenderer.outputSize(for: landscape, pixels: 2560, edge: .long)
+        check(landscapeShort == CGSize(width: 3413, height: 2560), "Landscape short edge determines output height")
+        check(landscapeLong == CGSize(width: 2560, height: 1920), "Landscape long edge determines output width")
+        let tall = CanvasRenderSnapshot(CanvasDocument(size: CGSize(width: 700, height: 1400)))
+        let tallImage = try CanvasRenderer.makeImage(tall, pixels: 1001, edge: .long)
+        check(tallImage.width == 501 && tallImage.height == 1001,
+              "Portrait long-edge export keeps the requested height after rounding")
+        do {
+            _ = try CanvasRenderer.outputSize(for: landscape, pixels: 16000, edge: .short)
+            preconditionFailure("Oversized short-edge export was accepted")
+        } catch CanvasExportError.tooLarge { checks += 1 }
+
         let beforeImport = store.documentRevision
         store.addLoadedImages([CanvasLoadedImage(url: URL(fileURLWithPath: "/tmp/canvas-transform-fixture.png"),
                                                 image: image, preview: image)], as: .photo)
@@ -75,6 +89,24 @@ import Combine
         store.clear()
         check(!store.commitTransform(layer, expectedRevision: store.documentRevision), "Deleted layer cannot be resurrected")
 
+        let ratioStore = CanvasStore()
+        let movable = CanvasLayer(name: "ratio", kind: .photo, center: CGPoint(x: 275, y: 198),
+                                  size: CGSize(width: 400, height: 200))
+        var locked = movable
+        locked.id = UUID()
+        locked.locked = true
+        ratioStore.mutate { $0.layers = [movable, locked] }
+        for _ in 0..<5 {
+            ratioStore.resizeCanvas(CGSize(width: 800, height: 450))
+            check(ratioStore.document.layers[0].size == CGSize(width: 300, height: 150),
+                  "Changing the short edge rescales the photo proportionally")
+            check(ratioStore.document.layers[1].center == locked.center && ratioStore.document.layers[1].size == locked.size,
+                  "Locked photos do not move during a ratio change")
+            ratioStore.resizeCanvas(CGSize(width: 800, height: 600))
+            check(ratioStore.document.layers[0].size == movable.size
+                  && ratioStore.document.layers[0].center == movable.center,
+                  "Repeated aspect-ratio round trips preserve the original size and position")
+        }
         let layoutStore = CanvasStore()
         func fixtureImage(width: Int, height: Int) -> CGImage {
             CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -84,6 +116,162 @@ import Combine
         let smallPhoto = fixtureImage(width: 60, height: 40)
         let largePhoto = fixtureImage(width: 600, height: 400)
         let portraitPhoto = fixtureImage(width: 40, height: 60)
+        let paperFitStore = CanvasStore()
+        let paperAsset = CanvasLoadedImage(url: URL(fileURLWithPath: "/tmp/portrait-paper.png"),
+                                           image: portraitPhoto, preview: portraitPhoto)
+        paperFitStore.addLoadedImages([paperAsset], as: .paper)
+        check(paperFitStore.selectedLayer?.paperPlacement == .contain
+              && paperFitStore.selectedLayer?.size == CGSize(width: 400, height: 600)
+              && paperFitStore.selectedLayer?.center == CGPoint(x: 400, y: 300),
+              "A portrait paper defaults to full-image fit on a landscape canvas")
+        paperFitStore.setSelectedPaperPlacement(.cover)
+        check(paperFitStore.selectedLayer?.paperPlacement == .cover
+              && paperFitStore.selectedLayer?.size == CGSize(width: 800, height: 1200),
+              "Fill mode covers the canvas while retaining the image aspect ratio")
+        paperFitStore.editSelected { $0.rotation = 45 }
+        check(paperFitStore.selectedLayer?.paperPlacement == nil,
+              "Manual rotation stops automatic paper placement")
+        paperFitStore.setSelectedPaperPlacement(.cover)
+        let diagonalPaper = paperFitStore.selectedLayer!
+        let canvasCorners = [CGPoint(x: 0, y: 0), CGPoint(x: 800, y: 0),
+                             CGPoint(x: 0, y: 600), CGPoint(x: 800, y: 600)]
+        check(canvasCorners.allSatisfy { corner in
+            let local = CanvasGeometry.localPoint(corner, center: diagonalPaper.center,
+                                                  rotation: diagonalPaper.rotation)
+            return abs(local.x) <= diagonalPaper.size.width / 2 + 0.00001
+                && abs(local.y) <= diagonalPaper.size.height / 2 + 0.00001
+        }, "Fill mode covers every canvas corner after rotating a paper")
+        paperFitStore.undo()
+        paperFitStore.undo()
+        paperFitStore.undo()
+        check(paperFitStore.selectedLayer?.paperPlacement == .contain
+              && paperFitStore.selectedLayer?.size == CGSize(width: 400, height: 600),
+              "A fit-mode change is one undoable edit")
+        paperFitStore.redo()
+        paperFitStore.rotateSelectedPaper90()
+        check(paperFitStore.selectedLayer?.rotation == 90
+              && near(paperFitStore.selectedLayer?.size.width ?? 0, 600)
+              && near(paperFitStore.selectedLayer?.size.height ?? 0, 900),
+              "A 90-degree rotation re-fits an automatic paper without distorting it")
+        paperFitStore.setSelectedPaperPlacement(.contain)
+        check(near(paperFitStore.selectedLayer?.size.width ?? 0, 800 * 2 / 3)
+              && near(paperFitStore.selectedLayer?.size.height ?? 0, 800),
+              "Complete-fit mode works after rotating a portrait paper into landscape orientation")
+        paperFitStore.resizeCanvas(to: .portrait)
+        check(paperFitStore.selectedLayer?.paperPlacement == .contain
+              && paperFitStore.selectedLayer?.center == CGPoint(x: 400, y: paperFitStore.document.size.height / 2)
+              && near(paperFitStore.selectedLayer?.size.height ?? 0, paperFitStore.document.size.width),
+              "Changing the canvas ratio re-fits an automatic paper to the new artboard")
+        paperFitStore.toggleLock(paperFitStore.selectedID!)
+        paperFitStore.resizeCanvas(to: .square)
+        check(paperFitStore.selectedLayer?.locked == true
+              && near(paperFitStore.selectedLayer?.size.height ?? 0, 800),
+              "A locked automatic background still follows the canvas ratio")
+        paperFitStore.toggleLock(paperFitStore.selectedID!)
+        var manualPaper = paperFitStore.selectedLayer!
+        manualPaper.center.x += 44
+        check(paperFitStore.commitTransform(manualPaper, expectedRevision: paperFitStore.documentRevision)
+              && paperFitStore.selectedLayer?.paperPlacement == nil,
+              "Dragging a paper switches it from automatic fit to manual placement")
+        paperFitStore.resizeCanvas(to: .landscape)
+        check(paperFitStore.selectedLayer?.paperPlacement == nil
+              && paperFitStore.selectedLayer?.center.x == 444,
+              "Changing the ratio keeps a manually placed paper off-center")
+        paperFitStore.setSelectedPaperPlacement(.cover)
+        check(paperFitStore.selectedLayer?.paperPlacement == .cover
+              && paperFitStore.selectedLayer?.center == CGPoint(x: 400, y: 300),
+              "A quick fit action restores automatic alignment for a manually placed paper")
+        paperFitStore.swapCanvasOrientation()
+        check(paperFitStore.document.size == CGSize(width: 600, height: 800)
+              && paperFitStore.selectedLayer?.center == CGPoint(x: 300, y: 400)
+              && near(paperFitStore.selectedLayer?.size.width ?? 0, 800),
+              "Switching canvas orientation re-fits the automatic paper")
+        paperFitStore.duplicateSelected()
+        check(paperFitStore.selectedLayer?.paperPlacement == nil,
+              "Duplicating an offset paper does not later snap its copy back to the canvas center")
+        let explicitFillStore = CanvasStore()
+        explicitFillStore.addLoadedImages([paperAsset], as: .paper, paperPlacement: .cover)
+        check(explicitFillStore.selectedLayer?.paperPlacement == .cover
+              && explicitFillStore.selectedLayer?.size == CGSize(width: 800, height: 1200),
+              "The configured fill default applies to a paper dragged onto the canvas")
+        let paperFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("canvas-paper-placement-\(UUID().uuidString).png")
+        let replacementFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("canvas-paper-replacement-\(UUID().uuidString).png")
+        defer {
+            try? FileManager.default.removeItem(at: paperFile)
+            try? FileManager.default.removeItem(at: replacementFile)
+        }
+        try NSBitmapImageRep(cgImage: portraitPhoto).representation(using: .png, properties: [:])!.write(to: paperFile)
+        try NSBitmapImageRep(cgImage: largePhoto).representation(using: .png, properties: [:])!.write(to: replacementFile)
+        let filePaperStore = CanvasStore()
+        let sourceID = UUID()
+        filePaperStore.usePaperImage(at: paperFile, name: "竖向底图", libraryID: sourceID, placement: .cover)
+        let loadDeadline = Date().addingTimeInterval(5)
+        while filePaperStore.isLoading && Date() < loadDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        check(!filePaperStore.isLoading && filePaperStore.selectedLayer?.paperPlacement == .cover
+              && filePaperStore.selectedLayer?.size == CGSize(width: 800, height: 1200)
+              && filePaperStore.selectedLayer?.paperLibraryID == sourceID,
+              "Clicking a library paper loads it with the selected default and preserves its source identity")
+        let paperSnapshot = CanvasRenderSnapshot(filePaperStore.document)
+        let photoStore = CanvasStore()
+        photoStore.addLoadedImages([CanvasImageLoader.load(paperFile)!], as: .photo)
+        let photoSnapshot = CanvasRenderSnapshot(photoStore.document)
+        photoStore.mutate { doc in
+            doc.layers[0].photo?.watermarks = [OverlayWatermark(
+                image: NSImage(cgImage: portraitPhoto, size: .zero), sourceURL: replacementFile)]
+        }
+        let marked = CanvasRenderSnapshot(photoStore.document)
+        check(marked.protectedInputs.contains(replacementFile), "A local watermark is protected along with the photo")
+        let backupBytes = try Data(contentsOf: paperFile)
+        let alias = paperFile.appendingPathExtension("link")
+        let hardLink = paperFile.appendingPathExtension("hard")
+        let ordinary = paperFile.appendingPathExtension("copy.png")
+        defer {
+            for url in [alias, hardLink, ordinary] { try? FileManager.default.removeItem(at: url) }
+        }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: paperFile)
+        try FileManager.default.linkItem(at: paperFile, to: hardLink)
+        for snapshot in [photoSnapshot, paperSnapshot] {
+            check(snapshot.protectedInputs.contains(paperFile), "Both photos and paper originals are protected")
+            for destination in [paperFile, alias, hardLink] {
+                do {
+                    try CanvasRenderer.export(snapshot, width: 400, png: true, to: destination)
+                    check(false, "An export must not replace a current source, even through an alias")
+                } catch ExportFileError.protectedSource(let name) {
+                    check(name == paperFile.lastPathComponent, "Source protection identifies the original file")
+                }
+                let survivingBytes = try Data(contentsOf: destination)
+                check(survivingBytes == backupBytes, "The original and its aliases remain byte-for-byte unchanged")
+            }
+        }
+        try CanvasRenderer.export(photoSnapshot, width: 400, png: true, to: ordinary)
+        check(CanvasImageLoader.load(ordinary)?.image.width == 400,
+              "The same export succeeds at an independent location")
+        let placedID = filePaperStore.selectedID!
+        filePaperStore.replacePaperImage(with: replacementFile, layerID: placedID)
+        let replacementDeadline = Date().addingTimeInterval(5)
+        while filePaperStore.isLoading && Date() < replacementDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        check(!filePaperStore.isLoading && filePaperStore.selectedID == placedID
+              && filePaperStore.selectedLayer?.size == CGSize(width: 900, height: 600)
+              && filePaperStore.selectedLayer?.paperPlacement == .cover
+              && filePaperStore.selectedLayer?.paperLibraryID == nil,
+              "Replacing a paper keeps its layer and fit mode while releasing the old library link")
+        let refreshedPaperID = UUID()
+        let refreshFitStore = CanvasStore()
+        let linkedPaper = CanvasLayer(name: "Linked", kind: .paper, image: smallPhoto,
+                                      center: CGPoint(x: 400, y: 300), size: CGSize(width: 800, height: 600),
+                                      paperLibraryID: refreshedPaperID, paperPlacement: .contain)
+        refreshFitStore.mutate { $0.layers = [linkedPaper] }
+        refreshFitStore.refreshPaperLibraryImage(id: refreshedPaperID, name: "Linked", image: portraitPhoto,
+                                                preview: portraitPhoto)
+        check(refreshFitStore.document.layers.first?.paperPlacement == .contain
+              && refreshFitStore.document.layers.first?.size == CGSize(width: 400, height: 600),
+              "Refreshing a linked image preserves its automatic full-fit mode")
         let photos = [smallPhoto, largePhoto, portraitPhoto].enumerated().map { index, image in
             CanvasLayer(name: "Photo \(index)", kind: .photo, image: image,
                         center: CGPoint(x: 90 + index * 40, y: 100),
@@ -169,6 +357,84 @@ import Combine
               && layoutStore.documentRevision == lockedPaperRevision, "A locked background cannot be silently replaced")
         check(layoutStore.usePaperColor(.white, name: "Overlay", addingLayer: true) && layoutStore.paperCount == 2,
               "An explicit additional paper action creates a separate layer")
+        let plain = CanvasStore()
+        plain.mutate(preservingArrangement: true) { $0 = layoutStore.document }
+        check(plain.document.arrangement != nil && plain.document.arrangement == beforePaperArrangement,
+              "The stacked-paper fixture has an active arrangement")
+        plain.selectedID = plain.document.layers[1].id
+        let lockedRevision = plain.documentRevision
+        plain.clearBackground()
+        check(plain.message?.contains("解锁") == true && plain.documentRevision == lockedRevision,
+              "None respects a locked lower paper even when an unlocked layer is selected")
+        plain.message = nil
+        plain.setBackground(CanvasColor(.blue))
+        check(plain.message != nil && plain.documentRevision == lockedRevision && plain.paperCount == 2,
+              "Solid does not partially clear a stack containing a locked paper")
+        plain.toggleLock(firstPaper.id)
+        let stack = plain.document.layers
+        let stackHistory = plain.undoCount
+        let originalPhotos = stack.filter { $0.kind == .photo }
+        plain.clearBackground()
+        check(plain.paperCount == 0 && plain.selectedID == nil && plain.document.background.alpha == 0
+              && !plain.hasBackground && !plain.shouldWarnMissingBackground && plain.undoCount == stackHistory + 1,
+              "None detaches all papers and intentionally selects transparency in one edit")
+        check(plain.document.arrangement == beforePaperArrangement && plain.document.layers.count == originalPhotos.count
+              && zip(plain.document.layers, originalPhotos).allSatisfy { a, b in
+                  a.id == b.id && a.center == b.center && a.size == b.size && a.rotation == b.rotation
+                    && a.image === b.image && a.opacity == b.opacity && a.locked == b.locked
+              }, "Every photo, its order, transform and arrangement survive a background change")
+        plain.clearBackground()
+        check(plain.undoCount == stackHistory + 1, "Repeated None is a no-op")
+        plain.undo()
+        check(plain.document.layers.map(\.id) == stack.map(\.id) && plain.paperCount == 2,
+              "One undo restores the full stack and its order")
+        plain.redo()
+        check(plain.document.background == .clear && plain.paperCount == 0, "Redo restores transparency")
+        plain.updateArrangement(gap: 22)
+        check(plain.document.arrangement?.gap == 22 && plain.document.layers[0].center != originalPhotos[0].center,
+              "The gap control still reflows photographs after clearing paper")
+        plain.undo()
+        plain.undo()
+        plain.selectedID = originalPhotos[0].id
+        plain.setBackground(CanvasColor(.red), fromColorPicker: true)
+        plain.setBackground(CanvasColor(.blue), fromColorPicker: true)
+        check(plain.document.background == CanvasColor(.blue) && plain.hasBackground && plain.paperCount == 0
+              && plain.undoCount == stackHistory + 1 && plain.selectedID == originalPhotos[0].id
+              && plain.document.arrangement == beforePaperArrangement, "Live colors share an undo step and keep photo selection")
+        plain.undo()
+        check(plain.paperCount == 2, "Undo after live color editing returns to all paper layers")
+        plain.redo()
+        plain.editSelected { $0.rotation = 34 }
+        plain.setBackground(CanvasColor(.red), fromColorPicker: true)
+        plain.undo()
+        check(plain.selectedLayer?.rotation == 34 && plain.document.background == CanvasColor(.blue),
+              "A separate transform breaks color coalescing")
+        plain.setBackground(.white)
+        check(plain.hasBackground && !plain.shouldWarnMissingBackground, "An explicit white fill is intentional")
+        plain.clearBackground()
+        plain.isLoading = true
+        plain.setBackground(.white)
+        plain.isLoading = false
+        plain.isExporting = true
+        plain.setBackground(.white)
+        plain.isExporting = false
+        check(plain.document.background == .clear, "Busy canvas ignores plain background changes")
+        check(plain.usePaperColor(.white, name: "Another") && !plain.document.hasChosenBase,
+              "A regular library choice replaces the prior plain base")
+        plain.undo()
+        check(plain.usePaperColor(.white, name: "Extra", addingLayer: true) && plain.document.background == .clear,
+              "An explicit extra paper keeps the base below it")
+        plain.clearBackground()
+        plain.clear()
+        check(!plain.document.showsCanvas && !plain.document.hasContent && plain.document.background == .white,
+              "Clear resets even an explicitly transparent base")
+        plain.mutate { $0.layers = originalPhotos }
+        check(plain.shouldWarnMissingBackground, "An untouched photo-only canvas still asks before export")
+        plain.clear()
+        plain.setBackground(.white)
+        check(plain.document.showsCanvas && plain.document.hasContent, "A standalone fill is visible and exportable")
+        plain.clearBackground()
+        check(plain.document.showsCanvas && !plain.document.hasContent, "An empty transparent sheet previews without exporting")
         layoutStore.toggleLock(photos[0].id)
         check(layoutStore.document.arrangement == nil, "Changing photo lock membership suspends automatic arrangement")
         let lockedPhotoBefore = layoutStore.document.layers.first { $0.id == photos[0].id }!

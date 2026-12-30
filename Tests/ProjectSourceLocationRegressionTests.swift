@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// Uses disposable source folders and metadata; never launches Finder or touches the user's library.
 @MainActor enum ProjectSourceLocationRegressionTests {
@@ -59,10 +60,11 @@ import Foundation
         let visibleProjectFiles = try manager.contentsOfDirectory(at: projectDirectory, includingPropertiesForKeys: nil)
         try check(!visibleProjectFiles.contains { $0.pathExtension.lowercased() == "png" },
                   "Cover previews never appear as loose image files beside project.json")
-        let cache = projectDirectory.appendingPathComponent(".thumbnails/v2", isDirectory: true)
+        let cache = reader.previewCache.folder(for: project.id)
+        try check(!manager.fileExists(atPath: projectDirectory.appendingPathComponent(".thumbnails").path), "Cache is outside Projects")
         let cachedFiles = try manager.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
         try check(cachedFiles.contains { $0.pathExtension == "png" },
-                  "The home cover is stored with the hidden disposable thumbnail cache")
+                  "The home cover is stored with the managed preview cache")
 
         let additional = root.appendingPathComponent("其他原片", isDirectory: true)
         try manager.createDirectory(at: additional, withIntermediateDirectories: true)
@@ -92,7 +94,7 @@ import Foundation
         let beforeRepair = try reader.sourceDirectoriesForProject(id: project.id)
         try check(beforeRepair.map(canonicalPath) == [canonicalPath(additional)],
                   "Missing source directories are omitted instead of exposing an internal project folder")
-        let repaired = reader.repairProject(id: project.id, locatingIn: movedSource)
+        let repaired = await reader.repairProject(id: project.id, locatingIn: movedSource)
         let repairedLocations = try reader.sourceDirectoriesForProject(id: project.id)
         try check(repaired == 1 && Set(repairedLocations.map(canonicalPath)) == Set([canonicalPath(additional), canonicalPath(movedSource)]),
                   "Repair reconnects the photo and makes Finder show the chosen new source folder")
@@ -213,6 +215,66 @@ import Foundation
         try check(orphanLibrary.message == "找不到项目记录的原始照片位置。请重新导入原照片，并选择「替换项目素材」重新连接。" &&
                   readableCopy == png,
                   "An old copy with no recorded source stays readable and explains how to reconnect by replacing project materials")
+        // Two cameras may produce equal basenames and even equal file sizes.
+        // Persist fixtures explicitly so duplicate-import UI does not alter their identities.
+        let repairID = UUID()
+        let repairFolder = projects.appendingPathComponent(repairID.uuidString, isDirectory: true)
+        let oldTree = root.appendingPathComponent("old-root", isDirectory: true)
+        let newTree = root.appendingPathComponent("new-root", isDirectory: true)
+        try manager.createDirectory(at: repairFolder, withIntermediateDirectories: true)
+        func makeCopy(_ path: String, bytes: Data = png) throws -> URL {
+            let target = newTree.appendingPathComponent(path)
+            try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: target)
+            return target
+        }
+        func reference(_ path: String, bytes: Data = png, live: Bool = false) -> ProjectAsset {
+            let url = (live ? newTree : oldTree).appendingPathComponent(path)
+            return ProjectAsset(id: UUID(), fileName: UUID().uuidString + ".png", name: url.lastPathComponent,
+                                sourcePath: canonicalPath(url), sourceFileSize: UInt64(bytes.count),
+                                contentRevision: UUID(), position: .zero, isReference: true)
+        }
+        let heavier = png + Data([1, 2, 3])
+        let a = try makeCopy("A/IMG_001.png")
+        let b = try makeCopy("B/IMG_001.png")
+        let c = try makeCopy("moved/IMG_002.png", bytes: heavier)
+        let d = try makeCopy("other/IMG_002.png")
+        _ = try makeCopy("x/ambiguous.png")
+        _ = try makeCopy("y/ambiguous.png")
+        _ = try makeCopy("x/wrong-size.png", bytes: heavier)
+        _ = try makeCopy("stay/already-linked.png")
+        _ = try makeCopy("x/corrupt.png", bytes: Data(repeating: 0, count: png.count))
+        _ = try makeCopy("x/one-candidate.png")
+        let refs = [reference("A/IMG_001.png"), reference("B/IMG_001.png"),
+                    reference("C/IMG_002.png", bytes: heavier), reference("D/IMG_002.png"),
+                    reference("Z/ambiguous.png"), reference("Z/wrong-size.png"),
+                    reference("stay/already-linked.png", live: true), reference("Z/already-linked.png"),
+                    reference("Z/corrupt.png"), reference("C/one-candidate.png"), reference("D/one-candidate.png")]
+        let collisions = ProjectDocument(id: repairID, name: "同名原图", createdAt: Date(), modifiedAt: Date(),
+                                         assets: refs, exports: [], thumbnailSize: 128)
+        try JSONEncoder().encode(collisions).write(to: repairFolder.appendingPathComponent("project.json"))
+        let repairer = ProjectLibraryStore(projectsDirectory: projects)
+        try check(repairer.projects.contains(where: { $0.id == repairID }), "The multiple-camera fixture is valid")
+        let repairedCount = await repairer.repairProject(id: repairID, locatingIn: newTree)
+        try check(repairedCount == 4 && !repairer.isRepairing, "Only four unambiguous missing photos were repaired")
+        let verifier = ProjectLibraryStore(projectsDirectory: projects)
+        verifier.openProject(id: repairID)
+        let persisted = verifier.currentProject!.assets
+        try check(persisted.prefix(4).compactMap(\.sourcePath) == [a, b, c, d].map(canonicalPath),
+                  "A re-opened document uses path suffixes, then file sizes, without collapsing camera names")
+        try check(zip(refs.prefix(4), persisted.prefix(4)).allSatisfy {
+            $0.id == $1.id && $0.contentRevision != $1.contentRevision
+        }, "Repair refreshes cached pixels while retaining project asset identity")
+        try check(zip(refs.dropFirst(4), persisted.dropFirst(4)).allSatisfy {
+            $0.sourcePath == $1.sourcePath && $0.contentRevision == $1.contentRevision
+        }, "Ambiguous guesses, size mismatches, unreadable files and live paths are left untouched")
+        let repeated = await verifier.repairProject(id: repairID, locatingIn: newTree)
+        try check(repeated == 0 && verifier.projects.first(where: { $0.id == repairID })?.missingCount == 6,
+                  "A second repair does not steal a live photo or claim one candidate twice")
+        let internalTarget = repairFolder.appendingPathComponent("wrong-size.png")
+        try png.write(to: internalTarget)
+        let protectedResult = await verifier.repairProject(id: repairID, locatingIn: projects)
+        try check(protectedResult == 0, "The internal project directory is never a replacement source")
         return checks
     }
 

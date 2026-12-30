@@ -310,8 +310,8 @@ nonisolated enum CropGeometry {
             watermarkPreviews[watermark.id] = CanvasImageLoader.thumbnail(image, maximum: 600)
         }
     }
-    func addWatermark(_ image: NSImage) {
-        let watermark = OverlayWatermark(image: image)
+    func addWatermark(_ image: NSImage, sourceURL: URL? = nil) {
+        let watermark = OverlayWatermark(image: image, sourceURL: sourceURL)
         cacheWatermark(watermark)
         change { $0.watermarks.append(watermark) }
         selectedWatermarkID = watermark.id; tool = .watermark

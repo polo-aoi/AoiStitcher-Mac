@@ -4,22 +4,21 @@ import UniformTypeIdentifiers
 
 struct LongStitchSidebar: View {
     @ObservedObject var preferences: LongStitchPreferences
-    var includePreferences = false
     var onWillChange: (() -> Void)? = nil
     @Binding var selectedWatermarkEdge: LongStitchEdge?
     var canvasLayout: LongStitchLayout? = nil
     var onLocateWatermark: ((LongStitchEdge) -> Void)? = nil
     var watermarkEditorRequestID: UUID? = nil
     @State private var path: [Route] = []
+    @State private var lastWatermarkEdge = LongStitchEdge.bottom
 
-    init(preferences: LongStitchPreferences, includePreferences: Bool = false,
+    init(preferences: LongStitchPreferences,
          onWillChange: (() -> Void)? = nil,
          selectedWatermarkEdge: Binding<LongStitchEdge?> = .constant(nil),
          canvasLayout: LongStitchLayout? = nil,
          onLocateWatermark: ((LongStitchEdge) -> Void)? = nil,
          watermarkEditorRequestID: UUID? = nil) {
         self.preferences = preferences
-        self.includePreferences = includePreferences
         self.onWillChange = onWillChange
         self._selectedWatermarkEdge = selectedWatermarkEdge
         self.canvasLayout = canvasLayout
@@ -30,28 +29,16 @@ struct LongStitchSidebar: View {
     private enum Route: Hashable {
         case edgeEditor(LongStitchEdge)
         case library(LongStitchEdge?)
-        case createWatermark(LongStitchEdge?)
-        case metadata(UUID)
-        case preferences
     }
 
     var body: some View {
         ZStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    LongStitchLayoutControls(preferences: preferences, onWillChange: onWillChange) {
+                    LongStitchLayoutControls(preferences: preferences, lastWatermarkEdge: $lastWatermarkEdge,
+                                             onWillChange: onWillChange) {
                         showEdgeEditor($0)
-                    } openLibrary: { navigate(.library(nil)) }
-                    if includePreferences {
-                        Divider()
-                        Button {
-                            navigate(.preferences)
-                        } label: {
-                            Label("快捷键与导出", systemImage: "slider.horizontal.3")
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.bordered)
-                    }
+                    } openLibrary: { navigate(.library($0)) }
                     if let error = preferences.libraryError {
                         Divider()
                         VStack(alignment: .leading, spacing: 8) {
@@ -86,11 +73,7 @@ struct LongStitchSidebar: View {
                                          })
                 case .library(let target):
                     LongStitchWatermarkLibraryPage(
-                        preferences: preferences,
-                        target: target,
-                        onBack: goBack,
-                        onAdd: { navigate(.createWatermark(target)) },
-                        onEdit: { navigate(.metadata($0)) },
+                        preferences: preferences, target: target, onBack: goBack,
                         onSelected: { itemID in
                             guard let target else { return }
                             onWillChange?()
@@ -98,29 +81,11 @@ struct LongStitchSidebar: View {
                             goBack()
                         }
                     )
-                case .createWatermark(let target):
-                    LongStitchWatermarkForm(
-                        preferences: preferences,
-                        onCancel: goBack,
-                        onComplete: { item in
-                            if let target {
-                                onWillChange?()
-                                preferences.selectWatermark(item.id, for: target)
-                                path = [.edgeEditor(target)]
-                            } else { goBack() }
-                        }
-                    )
-                case .metadata(let itemID):
-                    LongStitchWatermarkMetadataPage(preferences: preferences, itemID: itemID,
-                                                    onBack: goBack, onWillChange: onWillChange)
-                case .preferences:
-                    LongStitchShortcutAndExportPage(preferences: preferences, onBack: goBack,
-                                                   onWillChange: onWillChange)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(NSColor.windowBackgroundColor))
+        .background(AppPalette.background)
         .transaction { $0.animation = nil }
         .onChange(of: selectedWatermarkEdge) { _, edge in
             if let edge { showEdgeEditor(edge) }
@@ -136,21 +101,38 @@ struct LongStitchSidebar: View {
     private func showEdgeEditor(_ edge: LongStitchEdge) {
         endEditing()
         selectedWatermarkEdge = edge
+        lastWatermarkEdge = edge
         path = [.edgeEditor(edge)]
     }
 }
 
 struct LongStitchLayoutControls: View {
     @ObservedObject var preferences: LongStitchPreferences
-    var onWillChange: (() -> Void)? = nil
+    @Binding var lastWatermarkEdge: LongStitchEdge
+    var onWillChange: (() -> Void)?
     var editEdge: (LongStitchEdge) -> Void
-    var openLibrary: () -> Void
+    var openLibrary: (LongStitchEdge?) -> Void
+
+    // Keep the individual controls open even when a change happens to match a shortcut.
+    @State private var editingIndividually = false
+
+    private var mode: LongStitchMarginMode {
+        editingIndividually ? .custom : preferences.settings.marginMode
+    }
 
     private func update(_ mutation: (inout LongStitchSettings) -> Void) {
-        onWillChange?()
         var next = preferences.settings
         mutation(&next)
+        guard next != preferences.settings else { return }
+        onWillChange?()
         preferences.settings = next
+    }
+
+    private func selectMode(_ new: LongStitchMarginMode) {
+        // Commit the previous editor before changing the set of edges it controls.
+        LongStitchNumericEditing.commitDrafts()
+        editingIndividually = new == .custom
+        update { $0.applyMarginMode(new) }
     }
 
     var body: some View {
@@ -161,104 +143,190 @@ struct LongStitchLayoutControls: View {
                 Button("恢复默认") {
                     LongStitchNumericEditing.discardDrafts()
                     onWillChange?()
-                    preferences.restoreDefaults()
+                    editingIndividually = false
+                    lastWatermarkEdge = .bottom
+                    preferences.restoreLayoutDefaults()
                 }
                 .buttonStyle(.borderless)
-                .help("恢复长图拼接出厂设置；保留水印素材库和当前照片。")
+                .help("恢复方向、间距和留白设置，保留当前照片、导出设置和水印素材库。")
             }
-            Picker("排列方向", selection: Binding(
+            AppSegmentedPicker("排列方向", selection: Binding(
                 get: { preferences.settings.direction },
                 set: { value in update { $0.direction = value } }
-            )) {
-                ForEach(LongStitchDirection.allCases) { direction in Text(direction.title).tag(direction) }
-            }
-            .pickerStyle(.segmented).labelsHidden().accessibilityLabel("长图排列方向")
+            ), options: LongStitchDirection.allCases.map { AppSegment($0.title, value: $0) })
+            .accessibilityLabel("长图排列方向")
 
-            VStack(spacing: 6) {
-                HStack {
-                    Text("图片间距")
-                    Spacer()
-                    LongStitchNumberField(title: "图片间距", value: Binding(
-                        get: { preferences.settings.spacing },
-                        set: { value in update { $0.spacing = value } }
-                    ), range: 0...16_384, decimals: 0)
-                    Text("px").foregroundStyle(.secondary)
+            pixelControl("图片间距", value: Binding(
+                get: { preferences.settings.spacing },
+                set: { value in update { $0.spacing = value } }
+            ), maximum: 300)
+            Divider()
+            Text("留白").font(.callout.weight(.semibold))
+            AppSegmentedPicker("留白方式", selection: Binding(get: { mode }, set: selectMode),
+                               options: LongStitchMarginMode.allCases.map { AppSegment($0.rawValue, value: $0) })
+                .controlSize(.small)
+            switch mode {
+            case .off:
+                EmptyView()
+            case .bottom:
+                pixelControl("底部留白", value: edgeBinding(.bottom, \.size), maximum: 600)
+            case .uniform:
+                pixelControl("四边留白", value: Binding(
+                    get: { preferences.settings.bottom.size },
+                    set: { value in update { $0.setUniformMarginSize(value) } }
+                ), maximum: 600)
+            case .custom:
+                VStack(spacing: 7) {
+                    ForEach(LongStitchEdge.allCases) { edge in
+                        HStack(spacing: 7) {
+                            Text(edge.title).fixedSize()
+                            Toggle("\(edge.title)留白", isOn: edgeBinding(edge, \.isEnabled))
+                                .toggleStyle(.appSwitch).controlSize(.small).fixedSize()
+                            Group {
+                                LongStitchIntegerSlider(value: edgeBinding(edge, \.size),
+                                                        range: 0...600, label: "\(edge.title)留白")
+                                    .controlSize(.small)
+                                LongStitchNumberField(title: "\(edge.title)留白大小", value: edgeBinding(edge, \.size),
+                                                      range: 0...16_384)
+                                Text("px").foregroundStyle(.secondary)
+                            }
+                            .disabled(!preferences.settings[edge].isEnabled)
+                        }
+                    }
                 }
-                LongStitchIntegerSlider(value: Binding(
-                    get: { preferences.settings.spacing },
-                    set: { value in update { $0.spacing = value } }
-                ), range: 0...300, label: "图片间距")
             }
             Divider()
-            Text("四边留白").font(.callout.weight(.semibold))
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(LongStitchEdge.allCases) { edge in
-                    LongStitchMarginSummary(preferences: preferences, edge: edge,
-                                            onWillChange: onWillChange,
-                                            edit: { editEdge(edge) })
-                }
-            }
-            Button(action: openLibrary) {
-                Label("水印素材库", systemImage: "square.stack.3d.up")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.bordered)
+            LongStitchQuickWatermarks(preferences: preferences, onWillChange: onWillChange,
+                                      editEdge: editEdge, openLibrary: openLibrary, target: $lastWatermarkEdge)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onAppear { editingIndividually = preferences.settings.marginMode == .custom }
+        .onChange(of: preferences.settings.marginMode) { _, current in
+            if current == .custom { editingIndividually = true }
+        }
+    }
+
+    private func edgeBinding<Value>(_ edge: LongStitchEdge,
+                                    _ key: WritableKeyPath<LongStitchMargin, Value>) -> Binding<Value> {
+        Binding(get: { preferences.settings[edge][keyPath: key] },
+                set: { value in update { $0[edge][keyPath: key] = value } })
+    }
+
+    private func pixelControl(_ title: String, value: Binding<Double>, maximum: Double) -> some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text(title)
+                Spacer()
+                LongStitchNumberField(title: title, value: value, range: 0...16_384)
+                Text("px").foregroundStyle(.secondary)
+            }
+            LongStitchIntegerSlider(value: value, range: 0...maximum, label: title)
+        }
     }
 }
 
-private struct LongStitchMarginSummary: View {
+private struct LongStitchQuickWatermarks: View {
     @ObservedObject var preferences: LongStitchPreferences
-    let edge: LongStitchEdge
     var onWillChange: (() -> Void)?
-    var edit: () -> Void
+    var editEdge: (LongStitchEdge) -> Void
+    var openLibrary: (LongStitchEdge?) -> Void
+    @Binding var target: LongStitchEdge
+    @State private var importError: String?
 
-    private var margin: LongStitchMargin { preferences.settings[edge].sanitized() }
-    private var watermarkName: String? { preferences.library.item(id: margin.watermarkID)?.name }
-
-    private func binding<Value>(_ keyPath: WritableKeyPath<LongStitchMargin, Value>) -> Binding<Value> {
-        Binding {
-            preferences.settings[edge][keyPath: keyPath]
-        } set: { value in
-            onWillChange?()
-            var next = preferences.settings
-            var margin = next[edge]
-            margin[keyPath: keyPath] = value
-            next[edge] = margin.sanitized()
-            preferences.settings = next
-        }
-    }
+    private var edges: [LongStitchEdge] { preferences.settings.watermarkEdges }
+    private var edge: LongStitchEdge? { edges.contains(target) ? target : edges.first }
+    private var library: WatermarkLibraryStore { preferences.library }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text("\(edge.title)留白").frame(width: 56, alignment: .leading)
-                Toggle("\(edge.title)留白", isOn: binding(\.isEnabled))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small).fixedSize()
-                Spacer(minLength: 4)
-                LongStitchNumberField(title: "\(edge.title)留白大小", value: binding(\.size),
-                                      range: 0...16_384, decimals: 0)
-                    .disabled(!margin.isEnabled)
-                Text("px").foregroundStyle(.secondary).disabled(!margin.isEnabled)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("留白水印").font(.callout.weight(.semibold))
+                Spacer()
+                Button { openLibrary(edge) } label: {
+                    HStack(spacing: 4) {
+                        Text("水印素材库")
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    }.foregroundStyle(AppPalette.accent)
+                }.buttonStyle(.borderless)
             }
-            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-            HStack(spacing: 6) {
-                Text("水印：")
-                    .foregroundStyle(.secondary)
-                Text(watermarkName ?? "未选择")
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(watermarkName == nil ? Color.secondary : Color.primary)
-                Button("调整", action: edit)
-                    .buttonStyle(.borderless)
-                    .disabled(!margin.isEnabled)
+            if let edge {
+                if edges.count > 1 {
+                    AppSegmentedPicker("水印位置", selection: Binding(get: { edge }, set: { target = $0 }),
+                        options: edges.map {
+                            AppSegment($0.title + (preferences.settings[$0].usesWatermark ? " •" : ""), value: $0)
+                        }).controlSize(.small)
+                }
+                let current = library.item(id: preferences.settings[edge].watermarkID)
+                if let current {
+                    HStack(spacing: 8) {
+                        LongStitchLibraryThumbnail(library: library, itemID: current.id)
+                            .frame(width: 48, height: 36)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(edge.title)水印").font(.caption).foregroundStyle(.secondary)
+                            Text(current.name).lineLimit(1).truncationMode(.middle).help(current.name)
+                        }
+                        Spacer(minLength: 0)
+                        Button("调整") { editEdge(edge) }.buttonStyle(.borderless).foregroundStyle(AppPalette.accent)
+                        Button("移除") {
+                            onWillChange?()
+                            preferences.selectWatermark(nil, for: edge)
+                        }.buttonStyle(.borderless).foregroundStyle(AppPalette.secondaryText).help("只移除\(edge.title)水印，保留库中的素材")
+                    }
+                }
+                if !library.items.isEmpty {
+                    if current == nil {
+                        Text("点选图片添加\(edge.title)水印").font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 7) {
+                        ForEach(library.items.suffix(3).reversed()) { item in
+                            Button {
+                                guard library.image(for: item.id) != nil else {
+                                    importError = "无法读取“\(item.name)”，请重新导入。"; return
+                                }
+                                onWillChange?()
+                                preferences.selectWatermark(item.id, for: edge)
+                            } label: {
+                                LongStitchLibraryThumbnail(library: library, itemID: item.id)
+                                    .frame(maxWidth: .infinity).frame(height: 46)
+                                    .overlay { if current?.id == item.id {
+                                        RoundedRectangle(cornerRadius: 5).strokeBorder(AppPalette.accent, lineWidth: 2)
+                                    } }
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain).help("用于\(edge.title) • \(item.name)")
+                            .accessibilityLabel("将\(item.name)用于\(edge.title)")
+                            .accessibilityAddTraits(current?.id == item.id ? .isSelected : [])
+                        }
+                        Button { importOne(for: edge) } label: {
+                            Image(systemName: "plus").frame(width: 26, height: 44)
+                        }.buttonStyle(.appSecondary).help("导入并使用\(edge.title)水印")
+                            .accessibilityLabel("导入并使用\(edge.title)水印")
+                    }
+                } else {
+                    Button { importOne(for: edge) } label: {
+                        Label("导入\(edge.title)水印…", systemImage: "plus")
+                            .frame(maxWidth: .infinity)
+                    }.buttonStyle(.appSecondary)
+                }
+            } else {
+                Text("设置大于 0 的留白后，就能在这里添加水印。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            .font(.caption)
-            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
-            .opacity(margin.isEnabled ? 1 : 0.48)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: edges) { _, available in
+            if !available.contains(target), let next = available.first { target = next }
+        }
+        .alert("无法使用水印", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
+            Button("确定") { importError = nil }
+        } message: { Text(importError ?? "") }
+    }
+
+    private func importOne(for edge: LongStitchEdge) {
+        guard let url = WatermarkFilePicker.choose(multiple: false).first else { return }
+        do {
+            let item = try library.importImage(from: url, name: "", note: "")
+            onWillChange?()
+            preferences.selectWatermark(item.id, for: edge)
+        } catch { importError = error.localizedDescription }
     }
 }
 
@@ -268,108 +336,11 @@ private struct LongStitchIntegerSlider: View {
     let label: String
 
     var body: some View {
-        Slider(value: Binding(get: { min(max(value, range.lowerBound), range.upperBound) },
+        AppSlider(value: Binding(get: { min(max(value, range.lowerBound), range.upperBound) },
                               set: { value = $0.rounded() }), in: range) { editing in
             if editing { LongStitchNumericEditing.discardDrafts() }
         }
             .accessibilityLabel(label)
-    }
-}
-
-struct LongStitchExportSettingsView: View {
-    @ObservedObject var preferences: LongStitchPreferences
-    var outputSize: String = ""
-    var onWillChange: (() -> Void)? = nil
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("长图导出设置").font(.headline)
-                Spacer()
-                Button("完成") {
-                    NSApp.keyWindow?.makeFirstResponder(nil)
-                    dismiss()
-                }.keyboardShortcut(.defaultAction)
-            }
-            LongStitchExportSettingsFields(preferences: preferences, onWillChange: onWillChange)
-            if !outputSize.isEmpty {
-                Text(outputSize).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            Divider()
-            Button {
-                LongStitchNumericEditing.discardDrafts()
-                onWillChange?()
-                var next = preferences.settings
-                let defaults = LongStitchSettings()
-                next.exportShortEdge = defaults.exportShortEdge
-                next.exportPNG = defaults.exportPNG
-                preferences.settings = next
-            } label: {
-                Label("恢复导出默认设置", systemImage: "arrow.counterclockwise")
-            }
-        }
-        .padding(20).frame(width: 360)
-        .background(Color(NSColor.windowBackgroundColor))
-    }
-}
-
-struct LongStitchExportSettingsFields: View {
-    @ObservedObject var preferences: LongStitchPreferences
-    var onWillChange: (() -> Void)? = nil
-    @State private var draft = ""
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("短边像素")
-                Spacer()
-                TextField("2560", text: $draft)
-                    .textFieldStyle(.roundedBorder).frame(width: 100)
-                    .focused($isFocused)
-                    .onSubmit { commit() }
-                    .accessibilityLabel("长图短边像素，不包含留白")
-                Text("px").foregroundStyle(.secondary)
-            }
-            Text("不包含四边留白，留白会额外增加导出尺寸。")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Text("图片格式")
-                Spacer()
-                Picker("长图图片格式", selection: Binding(
-                    get: { preferences.settings.exportPNG },
-                    set: { value in
-                        onWillChange?()
-                        var next = preferences.settings; next.exportPNG = value; preferences.settings = next
-                    }
-                )) {
-                    Text("PNG").tag(true)
-                    Text("JPEG").tag(false)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 170)
-            }
-            if AppPreferences.exportWidth(draft) == nil {
-                Text("短边像素需为 1 到 16384 的整数。")
-                    .font(.callout).foregroundStyle(.red)
-            }
-        }
-        .onAppear { draft = preferences.settings.exportShortEdge }
-        .onChange(of: preferences.settings.exportShortEdge) { _, value in
-            draft = value
-        }
-        .onReceive(NotificationCenter.default.publisher(for: LongStitchNumericEditing.discardNotification)) { _ in
-            draft = preferences.settings.exportShortEdge
-        }
-        .onChange(of: isFocused) { _, focused in if !focused { commit() } }
-        .onDisappear { commit() }
-    }
-
-    private func commit() {
-        guard AppPreferences.exportWidth(draft) != nil else { return }
-        guard preferences.settings.exportShortEdge != draft else { return }
-        onWillChange?()
-        var next = preferences.settings; next.exportShortEdge = draft; preferences.settings = next
     }
 }
 
@@ -384,11 +355,14 @@ struct LongStitchNumberField: View {
 
     var body: some View {
         TextField(title, text: $draft)
-            .textFieldStyle(.roundedBorder).frame(width: 64)
+            .textFieldStyle(.appRoundedBorder).frame(width: 64)
             .focused($isFocused)
             .onSubmit { commit() }
             .onAppear { draft = formatted(value) }
             .onChange(of: value) { _, newValue in draft = formatted(newValue) }
+            .onReceive(NotificationCenter.default.publisher(for: LongStitchNumericEditing.commitNotification)) { _ in
+                if isFocused { commit() }
+            }
             .onReceive(NotificationCenter.default.publisher(for: LongStitchNumericEditing.discardNotification)) { _ in
                 draft = formatted(value)
             }
@@ -416,6 +390,13 @@ struct LongStitchNumberField: View {
 }
 
 enum LongStitchNumericEditing {
+    static let commitNotification = Notification.Name("aoipic.longStitch.commitNumericDrafts")
+
+    static func commitDrafts() {
+        NotificationCenter.default.post(name: commitNotification, object: nil)
+        NSApp.keyWindow?.makeFirstResponder(nil)
+    }
+
     static let discardNotification = Notification.Name("aoipic.longStitch.discardNumericDrafts")
 
     static func discardDrafts() {

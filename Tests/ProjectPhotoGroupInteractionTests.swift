@@ -59,7 +59,11 @@ import AppKit
         handle.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 10, y: 20), in: handle))
         handle.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: 10, y: 40), in: handle))
         try check(began == 2 && !handle.accessibilityPerformPress(), "Inactive handles reject mouse and accessibility actions")
+        handle.memberCount = 3
+        try check(handle.toolTip == nil, "A hidden group handle cannot show a tooltip over an editor")
         handle.isActive = true
+        try check(handle.toolTip == "3 张照片；点击选中整组；拖动调整顺序",
+                  "The active group handle restores its updated count")
         try check(handle.accessibilityPerformPress() && chosen == 4, "Keyboard and accessibility activation select the group")
 
         let scroll = NSScrollView(frame: .zero)

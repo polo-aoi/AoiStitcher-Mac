@@ -141,7 +141,7 @@ import SwiftUI
                     ProjectMaterialBoard(
                         assets: model.positionedAssets(in: id), selection: $model.selection,
                         thumbnailSize: model.thumbnailSize, viewZoom: .constant(1),
-                        fitRequest: 0, thumbnails: [:], badges: [:],
+                        fitRequest: 0, thumbnails: [:],
                         onMove: { _ in }, onImport: { _, _ in }, onActivate: { _ in },
                         isGroupRow: true,
                         onGroupChoose: {

@@ -90,7 +90,7 @@ import AppKit
         style.gap = 40; style.padding = 60; style.borderRadius = 20; style.backgroundColor = .black
         style.backgroundImage = image; style.backgroundImageURL = urls[16]
         store.setStyle(style); store.resetStyleToDefaults()
-        check(store.state.style.gap == 8 && store.state.style.padding == 16 && store.state.style.borderRadius == 0 && store.state.style.backgroundColor == .white, "Restore style uses the product defaults")
+        check(store.state.style.gap == 8 && store.state.style.padding == 16 && store.state.style.borderRadius == 0 && store.state.style.backgroundColor == .black, "Restore layout leaves the paper untouched")
         check(store.state.style.backgroundImage === image && store.state.style.backgroundImageURL == urls[16] && store.photoCount == 3, "Restore style keeps the background image and all photos")
         check(store.photoCount == 3, "Imports retain all photos")
         let slotCountStore = GridCollageStore(photoCount: 3)
@@ -163,6 +163,39 @@ import AppKit
         check(CGImageDestinationFinalize(destination), "Fixture encodes")
         let brokenURL = temp.appendingPathComponent("broken.jpg")
         try Data([0,1,2,3]).write(to:brokenURL)
+        let backgroundStore = GridCollageStore(photoCount: 1)
+        var successfulPaperUses = 0
+        backgroundStore.setBackgroundImage(sourceURL) { successfulPaperUses += 1 }
+        for _ in 0..<1000 where backgroundStore.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        check(successfulPaperUses == 1 && backgroundStore.state.style.backgroundImageURL == sourceURL
+              && backgroundStore.state.style.backgroundImage != nil,
+              "Selecting a readable library paper updates the background and records successful use")
+        backgroundStore.setBackgroundImage(brokenURL) { successfulPaperUses += 1 }
+        for _ in 0..<1000 where backgroundStore.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        check(successfulPaperUses == 1 && backgroundStore.state.style.backgroundImageURL == sourceURL,
+              "A failed paper read leaves the background and recent-use callback unchanged")
+        check(backgroundStore.state.style.backgroundRevision == SourceFileRevision(sourceURL),
+              "Applied papers retain the source identity from preview loading")
+        backgroundStore.setPlainPaper(.black)
+        let solid = backgroundStore.state.style
+        check(solid.paperKind == .solid && solid.backgroundColor == .black && solid.backgroundImage == nil &&
+              solid.backgroundImageURL == nil && solid.backgroundRevision == nil,
+              "An instant solid replaces both preview and source of the previous library paper")
+        backgroundStore.resetStyleToDefaults()
+        check(backgroundStore.state.style.backgroundColor == .black, "Reset layout preserves the chosen solid")
+        backgroundStore.setPlainPaper(nil)
+        check(backgroundStore.state.style.paperKind == .none && backgroundStore.state.style.backgroundColor == .clear,
+              "None removes the solid fill")
+        backgroundStore.setBackgroundImage(sourceURL)
+        for _ in 0..<1000 where backgroundStore.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        check(backgroundStore.state.style.paperKind == .library, "Can choose a library image again after None")
+        backgroundStore.setPlainPaper(nil)
+        backgroundStore.resetStyleToDefaults()
+        let emptyPaper = backgroundStore.state.style
+        check(emptyPaper.paperKind == .none && emptyPaper.backgroundImage == nil &&
+              emptyPaper.backgroundImageURL == nil && emptyPaper.backgroundRevision == nil &&
+              FileManager.default.fileExists(atPath: sourceURL.path),
+              "None survives a style reset, detaches the file and preserves the original")
         let asyncStore = GridCollageStore(photoCount:2)
         asyncStore.importURLs([sourceURL,brokenURL])
         for _ in 0..<1000 where asyncStore.isLoading { try await Task.sleep(for:.milliseconds(5)) }
@@ -267,6 +300,22 @@ import AppKit
         cancelledSaveStore.clearAll()
         for _ in 0..<40 { try await Task.sleep(for: .milliseconds(5)) }
         check(cancelledSaveStore.photoCount == 0 && cancelledSaveStore.state.slots["slot-1"]!.editedImageURL == nil && !cancelledSaveStore.isLoading, "Late successful disk writes cannot resurrect a photo after clear")
+        let staleURL = temp.appendingPathComponent("changed-original.png")
+        try originalBytes.write(to: staleURL, options: .atomic)
+        let guarded = GridCollageStore(photoCount: 1)
+        guarded.importURLs([staleURL])
+        for _ in 0..<1000 where guarded.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        let revision = guarded.orderedSlots.first?.sourceRevision
+        check(revision != nil && revision == SourceFileRevision(staleURL), "A preview captures its matching file revision")
+        try originalBytes.write(to: staleURL, options: .atomic)
+        check(revision != SourceFileRevision(staleURL), "A same-size replacement has a different file identity")
+        do {
+            _ = try await guarded.makeCropItem(for: "slot-1")
+            check(false, "Crop must not open pixels that differ from the original preview")
+        } catch ExportFileError.changedSource(let name) {
+            check(name == staleURL.lastPathComponent && !guarded.isLoading && guarded.photoCount == 1,
+                  "A changed source releases the loading state and retains the previous photo")
+        }
         let finalOriginalBytes = try Data(contentsOf: fullURL)
         check(finalOriginalBytes == originalBytes, "Editing, swapping, replacement and failed saves never alter the original source")
         print("PASS: \(checks) grid collage model checks (1–16 presets, recursive layout, nested divider limits, crop bounds, transforms, safe imports, full-resolution editing, recipe restore, source protection)")

@@ -130,12 +130,12 @@ struct LongStitchWatermarkSelection: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Path { $0.addRect(rect) }
-                .stroke(Color.accentColor, lineWidth: LongStitchWatermarkGeometry.selectionLineWidth)
+                .stroke(AppPalette.accent, lineWidth: LongStitchWatermarkGeometry.selectionLineWidth)
             ForEach(LongStitchWatermarkCorner.allCases, id: \.self) { corner in
                 Circle()
                     .fill(Color.white)
                     .overlay {
-                        Circle().stroke(Color.accentColor,
+                        Circle().stroke(AppPalette.accent,
                                         lineWidth: LongStitchWatermarkGeometry.selectionLineWidth)
                     }
                     .frame(width: LongStitchWatermarkGeometry.handleDiameter,

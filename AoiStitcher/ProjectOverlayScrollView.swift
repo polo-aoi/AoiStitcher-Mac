@@ -1,6 +1,11 @@
 import AppKit
 import SwiftUI
 
+enum ProjectScrollThumbStyle {
+    case standard
+    case materialSidebar
+}
+
 /// The library's scrollbars use overlay geometry even when macOS prefers legacy tracks.
 class ProjectOverlayScrollView: NSScrollView {
     private var overlayStyle: ProjectOverlayScrollbarStyle?
@@ -48,6 +53,9 @@ class ProjectOverlayScrollView: NSScrollView {
 private final class ProjectOverlayScroller: NSScroller {
     override class var isCompatibleWithOverlayScrollers: Bool { true }
     override var isOpaque: Bool { false }
+    var thumbStyle: ProjectScrollThumbStyle = .standard {
+        didSet { if oldValue != thumbStyle { needsDisplay = true } }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         NSGraphicsContext.current?.cgContext.clear(dirtyRect)
@@ -60,21 +68,33 @@ private final class ProjectOverlayScroller: NSScroller {
         guard isEnabled, knobProportion < 1 else { return }
         var thumb = rect(for: .knob)
         guard thumb.width > 0, thumb.height > 0 else { return }
-        if bounds.height > bounds.width {
-            thumb = CGRect(x: bounds.midX - 2.5, y: thumb.minY + 1,
-                           width: 5, height: max(0, thumb.height - 2))
+        let isVertical = bounds.height > bounds.width
+        let isMaterialSidebar = isVertical && thumbStyle == .materialSidebar
+        let highContrast = isMaterialSidebar && NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let thickness: CGFloat = isMaterialSidebar ? (highContrast ? 4.5 : 3.5) : 5
+        let endInset: CGFloat = isMaterialSidebar ? 3 : 1
+        let radius = thickness / 2
+        // Only shrink the painted thumb. AppKit still uses the full knob for mouse dragging.
+        if isVertical {
+            thumb = CGRect(x: bounds.midX - radius, y: thumb.minY + endInset,
+                           width: thickness, height: max(0, thumb.height - 2 * endInset))
         } else {
-            thumb = CGRect(x: thumb.minX + 1, y: bounds.midY - 2.5,
-                           width: max(0, thumb.width - 2), height: 5)
+            thumb = CGRect(x: thumb.minX + endInset, y: bounds.midY - radius,
+                           width: max(0, thumb.width - 2 * endInset), height: thickness)
         }
-        NSColor.labelColor.withAlphaComponent(0.36).setFill()
-        NSBezierPath(roundedRect: thumb, xRadius: 2.5, yRadius: 2.5).fill()
+        guard !thumb.isEmpty else { return }
+        let tint = isMaterialSidebar
+            ? AppPalette.nsSecondaryText.withAlphaComponent(highContrast ? 0.82 : 0.55)
+            : NSColor.labelColor.withAlphaComponent(0.36)
+        tint.setFill()
+        NSBezierPath(roundedRect: thumb, xRadius: radius, yRadius: radius).fill()
     }
 }
 
 /// Scoped to one scroll view; no application-wide appearance changes.
 private final class ProjectOverlayScrollbarStyle {
     private weak var scrollView: NSScrollView?
+    var verticalThumbStyle: ProjectScrollThumbStyle
     private let previousStyle: NSScroller.Style
     private let previousAutohides: Bool
     private let previousVerticalScroller: NSScroller?
@@ -86,8 +106,9 @@ private final class ProjectOverlayScrollbarStyle {
     private var lastOrigin: CGPoint?
     private var applying = false
 
-    init(scrollView: NSScrollView) {
+    init(scrollView: NSScrollView, verticalThumbStyle: ProjectScrollThumbStyle = .standard) {
         self.scrollView = scrollView
+        self.verticalThumbStyle = verticalThumbStyle
         previousStyle = scrollView.scrollerStyle
         previousAutohides = scrollView.autohidesScrollers
         previousVerticalScroller = scrollView.verticalScroller
@@ -125,6 +146,7 @@ private final class ProjectOverlayScrollbarStyle {
             scrollView.verticalScroller = ProjectOverlayScroller(frame: CGRect(x: 0, y: 0, width: 12, height: 100))
             installedVerticalScroller = scrollView.verticalScroller
         }
+        (scrollView.verticalScroller as? ProjectOverlayScroller)?.thumbStyle = verticalThumbStyle
         if !(scrollView.horizontalScroller is ProjectOverlayScroller) {
             scrollView.horizontalScroller = ProjectOverlayScroller(frame: CGRect(x: 0, y: 0, width: 100, height: 12))
             installedHorizontalScroller = scrollView.horizontalScroller
@@ -161,17 +183,22 @@ private final class ProjectOverlayScrollbarStyle {
 
 extension View {
     /// Apply to the content *inside* a SwiftUI ScrollView, not to the scroll container.
-    func projectOverlayScrollbars() -> some View {
-        background(ProjectOverlayScrollbarReader().allowsHitTesting(false))
+    func projectOverlayScrollbars(verticalThumbStyle: ProjectScrollThumbStyle = .standard) -> some View {
+        background(ProjectOverlayScrollbarReader(verticalThumbStyle: verticalThumbStyle).allowsHitTesting(false))
     }
 }
 
 private struct ProjectOverlayScrollbarReader: NSViewRepresentable {
+    let verticalThumbStyle: ProjectScrollThumbStyle
+
     func makeNSView(context: Context) -> ProjectOverlayScrollbarReaderView {
-        ProjectOverlayScrollbarReaderView()
+        let view = ProjectOverlayScrollbarReaderView()
+        view.verticalThumbStyle = verticalThumbStyle
+        return view
     }
 
     func updateNSView(_ view: ProjectOverlayScrollbarReaderView, context: Context) {
+        view.verticalThumbStyle = verticalThumbStyle
         view.scheduleAttach()
     }
 
@@ -181,6 +208,7 @@ private struct ProjectOverlayScrollbarReader: NSViewRepresentable {
 }
 
 private final class ProjectOverlayScrollbarReaderView: NSView {
+    var verticalThumbStyle: ProjectScrollThumbStyle = .standard
     private weak var styledScrollView: NSScrollView?
     private var style: ProjectOverlayScrollbarStyle?
     private var hoverTracking: NSTrackingArea?
@@ -207,9 +235,10 @@ private final class ProjectOverlayScrollbarReaderView: NSView {
             guard self.window != nil, let scroll = self.enclosingScrollView else { return }
             if self.styledScrollView !== scroll {
                 self.style?.restore()
-                self.style = ProjectOverlayScrollbarStyle(scrollView: scroll)
+                self.style = ProjectOverlayScrollbarStyle(scrollView: scroll, verticalThumbStyle: self.verticalThumbStyle)
                 self.styledScrollView = scroll
             } else {
+                self.style?.verticalThumbStyle = self.verticalThumbStyle
                 self.style?.apply()
             }
         }

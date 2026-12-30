@@ -50,7 +50,7 @@ struct ProjectDispatchSheet: View {
                         .disabled(isBlocked)
                 }
                 Button(primaryActionTitle) { send(.append) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.appPrimary)
                     .keyboardShortcut(.defaultAction)
                     .disabled(isBlocked || appendExceedsLimit)
             }
@@ -68,7 +68,7 @@ struct ProjectDispatchSheet: View {
             Toggle("以后不再询问是否分组", isOn: $suppressGroupingPrompt)
                 .toggleStyle(.checkbox)
                 .font(.callout)
-            Text("可在「设置 > 通用 > 使用引导」中重新开启。")
+            Text("可在「设置 → 通用」中重新开启分组询问。")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(.vertical, 2)

@@ -5,21 +5,30 @@ struct CanvasWorkspace: NSViewRepresentable {
     @ObservedObject var store: CanvasStore
     var isActive: Bool
     var settings: CanvasInteractionSettings
+    var materialLibrary: ProjectLibraryStore?
+    var defaultPaperPlacement: CanvasPaperPlacement = .contain
     var onCrop: (CanvasLayer) -> Void
     var onReplace: (CanvasLayer) -> Void
+    var onPaperDrop: (PaperLibraryDragPayload) -> Bool = { _ in false }
 
     func makeNSView(context: Context) -> CanvasWorkspaceView {
         let view = CanvasWorkspaceView()
         view.store = store; view.onCrop = onCrop; view.onReplace = onReplace
+        view.materialLibrary = materialLibrary
+        view.onPaperDrop = onPaperDrop
         view.isActive = isActive; view.settings = settings
+        view.defaultPaperPlacement = defaultPaperPlacement
         return view
     }
 
     func updateNSView(_ view: CanvasWorkspaceView, context: Context) {
         view.isActive = isActive
         view.settings = settings
+        view.defaultPaperPlacement = defaultPaperPlacement
         view.onCrop = onCrop
         view.onReplace = onReplace
+        view.materialLibrary = materialLibrary
+        view.onPaperDrop = onPaperDrop
         view.synchronizeDocument()
         view.refreshSelectionToolbar()
         if view.lastFitRequest != store.fitRequest {
@@ -35,15 +44,82 @@ struct CanvasWorkspace: NSViewRepresentable {
 
 final class CanvasWorkspaceView: NSView {
     var store: CanvasStore!
+    weak var materialLibrary: ProjectLibraryStore?
     var snapshot: CanvasRenderSnapshot?
+    private var detailTasks: [UUID: Task<Void, Never>] = [:]
+    private var demands: [UUID: DetailRequest] = [:]
+    private var tiles: [UUID: DetailTile] = [:]
+
+    private func dropDetails() {
+        detailTasks.values.forEach { $0.cancel() }
+        detailTasks.removeAll()
+        demands.removeAll()
+        tiles.removeAll()
+    }
+
+    private func resolveDetails(_ display: inout CanvasRenderSnapshot) {
+        guard isActive, let window, scale > 0 else { dropDetails(); return }
+        let clip = CGRect(origin: canvasPoint(bounds.origin),
+                          size: CGSize(width: bounds.width / scale, height: bounds.height / scale))
+            .intersection(CGRect(origin: .zero, size: display.size))
+        var next: [UUID: DetailRequest] = [:]
+        // Bound the aggregate cost of overlapping photo layers. Favor the top
+        // layers and always allow one large visible region on a high-DPI screen.
+        var remainingPixels: CGFloat = 48_000_000
+        for i in display.layers.indices.reversed() {
+            let layer = display.layers[i]
+            guard layer.bounds.intersects(clip), let base = layer.image else { continue }
+            let frame = CGRect(x: -layer.size.width / 2, y: -layer.size.height / 2,
+                               width: layer.size.width, height: layer.size.height)
+            if let source = layer.source {
+                let visible = clip.offsetBy(dx: -layer.center.x, dy: -layer.center.y)
+                    .applying(.init(rotationAngle: -layer.rotation * .pi / 180))
+                guard let request = DetailRequest(url: source.url, revision: source.revision, token: layer.id,
+                                                  base: base, frame: frame, visible: visible,
+                                                  scale: scale * window.backingScaleFactor) else { continue }
+                let ratio = min(1, CGFloat(request.limit) / max(source.size.width, source.size.height))
+                let fraction = request.region.width * request.region.height
+                let cost = source.size.width * source.size.height * ratio * ratio * (fraction >= 0.8 ? 1 : fraction)
+                guard next.isEmpty || cost <= remainingPixels else { continue }
+                remainingPixels -= cost
+                next[layer.id] = request
+                if let tile = tiles[layer.id], tile.covers(request) { display.layers[i].detail = tile }
+            } else if max(frame.width, frame.height) * scale * window.backingScaleFactor > CGFloat(max(base.width, base.height)),
+                      let full = store.document.layers.first(where: { $0.id == layer.id })?.image {
+                display.layers[i].image = full
+            }
+        }
+        guard demands != next else { return }
+        for id in demands.keys where demands[id] != next[id] {
+            detailTasks.removeValue(forKey: id)?.cancel()
+            if next[id] == nil { tiles[id] = nil }
+        }
+        for layer in display.layers.reversed() {
+            let id = layer.id
+            guard let request = next[id], demands[id] != request else { continue }
+            detailTasks[id] = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                let result = await DetailDecoder.shared.tile(request)
+                guard !Task.isCancelled, let self, self.demands[id] == request else { return }
+                self.detailTasks[id] = nil
+                self.tiles[id] = result
+                self.needsDisplay = true
+            }
+        }
+        demands = next
+    }
+
     var onCrop: ((CanvasLayer) -> Void)?
     var onReplace: ((CanvasLayer) -> Void)?
+    var onPaperDrop: ((PaperLibraryDragPayload) -> Bool)?
     var isActive = true {
         didSet {
             guard oldValue != isActive else { return }
             if isActive {
-                registerForDraggedTypes([.fileURL, NSPasteboard.PasteboardType("com.aoipic.paper-url")])
+                registerForDraggedTypes([EditorMaterialDragSource.type, .fileURL, NSPasteboard.PasteboardType("com.aoipic.paper-url"),
+                                         PaperLibraryDragPayload.type])
             } else {
+                dropDetails()
                 unregisterDraggedTypes()
                 finishInteraction(clearKeyboard: true)
             }
@@ -54,6 +130,7 @@ final class CanvasWorkspaceView: NSView {
     var settings = CanvasInteractionSettings() {
         didSet { if settings != oldValue { finishInteraction(clearKeyboard: true) } }
     }
+    var defaultPaperPlacement: CanvasPaperPlacement = .contain
     var lastFitRequest = -1
     private var zoom: CGFloat = 1
     private var pan = CGPoint.zero
@@ -78,6 +155,9 @@ final class CanvasWorkspaceView: NSView {
     private var interaction: Interaction?
     private var selectionToolbar: NSHostingView<CanvasSelectionToolbar>?
     private var selectionToolbarSize = CGSize.zero
+    private var selectionToolbarKind: CanvasLayerKind?
+    private var selectionToolbarHasImage = false
+    private var selectionToolbarPlacement: CanvasPaperPlacement?
     private let cornerSigns = [CGPoint(x: -1, y: -1), CGPoint(x: 1, y: -1),
                                CGPoint(x: 1, y: 1), CGPoint(x: -1, y: 1)]
     override var isFlipped: Bool { true }
@@ -86,7 +166,8 @@ final class CanvasWorkspaceView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        registerForDraggedTypes([.fileURL, NSPasteboard.PasteboardType("com.aoipic.paper-url")])
+        registerForDraggedTypes([EditorMaterialDragSource.type, .fileURL, NSPasteboard.PasteboardType("com.aoipic.paper-url"),
+                                 PaperLibraryDragPayload.type])
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("拼图画布。使用素材列表选择图片，方向键移动，Shift 加方向键移动十个像素。")
@@ -123,12 +204,19 @@ final class CanvasWorkspaceView: NSView {
 
     override func viewDidHide() {
         super.viewDidHide()
+        dropDetails()
         finishInteraction(clearKeyboard: true)
     }
 
     override func viewDidUnhide() {
         super.viewDidUnhide()
+        needsDisplay = true
         updateSelectionToolbar()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -137,6 +225,7 @@ final class CanvasWorkspaceView: NSView {
     }
 
     func disconnect() {
+        dropDetails()
         if let keyboardMonitor { NSEvent.removeMonitor(keyboardMonitor); self.keyboardMonitor = nil }
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
@@ -145,6 +234,8 @@ final class CanvasWorkspaceView: NSView {
         selectionToolbar?.removeFromSuperview()
         selectionToolbar = nil
         selectionToolbarSize = .zero
+        selectionToolbarKind = nil
+        selectionToolbarPlacement = nil
     }
 
     func synchronizeDocument() {
@@ -159,6 +250,7 @@ final class CanvasWorkspaceView: NSView {
             finishInteraction(clearKeyboard: true, commit: false)
             return
         }
+        if !store.document.showsCanvas { dropDetails() }
         snapshot = CanvasRenderSnapshot(store.document, preview: true)
         snapshotRevision = store.documentRevision
         needsDisplay = true
@@ -203,6 +295,12 @@ final class CanvasWorkspaceView: NSView {
         // Keyboard events lack pointer coordinates. Observe only Space over
         // this active viewport, so panning also works before its first click.
         let pointer = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "q",
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           bounds.contains(pointer), interaction == nil, rightClickStart == nil {
+            resetViewport()
+            return nil
+        }
         if event.type == .keyDown, event.keyCode == 49,
            settings.panMode == .keyboard, settings.panKey == .space,
            spacePressed || bounds.contains(pointer) {
@@ -248,14 +346,46 @@ final class CanvasWorkspaceView: NSView {
         updateSelectionToolbar()
     }
 
+    // Fixed-size preview tile, independent of document dimensions and zoom.
+    private static let transparencyPattern = NSColor(patternImage: NSImage(
+        size: CGSize(width: 16, height: 16), flipped: false
+    ) { rect in
+        NSColor(calibratedWhite: 0.95, alpha: 1).setFill()
+        rect.fill()
+        NSColor(calibratedWhite: 0.83, alpha: 1).setFill()
+        CGRect(x: 0, y: 0, width: 8, height: 8).fill()
+        CGRect(x: 8, y: 8, width: 8, height: 8).fill()
+        return true
+    })
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.controlBackgroundColor.setFill(); bounds.fill()
-        guard let snapshot, !snapshot.layers.isEmpty,
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        (dark ? NSColor(calibratedWhite: 0.14, alpha: 1)
+              : NSColor(calibratedWhite: 0.90, alpha: 1)).setFill()
+        bounds.fill()
+        guard let snapshot, store.document.showsCanvas,
               let context = NSGraphicsContext.current?.cgContext else { return }
+        let canvasRect = CGRect(origin: origin,
+                                size: CGSize(width: snapshot.size.width * scale,
+                                             height: snapshot.size.height * scale))
+        context.saveGState()
+        context.setShadow(offset: CGSize(width: 0, height: 1), blur: 10,
+                          color: NSColor.black.withAlphaComponent(dark ? 0.28 : 0.13).cgColor)
+        context.setFillColor(NSColor.white.cgColor)
+        context.fill(canvasRect)
+        context.restoreGState()
+        if snapshot.background.alpha < 1 {
+            context.saveGState()
+            Self.transparencyPattern.setFill()
+            canvasRect.fill()
+            context.restoreGState()
+        }
         context.saveGState()
         context.clip(to: bounds)
         context.translateBy(x: origin.x, y: origin.y); context.scaleBy(x: scale, y: scale)
-        CanvasRenderer.draw(snapshot, in: context,
+        var display = snapshot
+        resolveDetails(&display)
+        CanvasRenderer.draw(display, in: context,
                             interpolationQuality: interaction != nil || rightClickDidDrag || zoomPublication != nil ? .medium : .high)
         if guideX || guideY {
             context.setStrokeColor(NSColor.systemTeal.cgColor); context.setLineWidth(1 / scale)
@@ -265,13 +395,17 @@ final class CanvasWorkspaceView: NSView {
         }
         if let layer = previewLayer ?? store.selectedLayer { drawSelection(layer, context: context) }
         context.restoreGState()
+        context.setStrokeColor((dark ? NSColor.white.withAlphaComponent(0.22)
+                                     : NSColor.black.withAlphaComponent(0.13)).cgColor)
+        context.setLineWidth(1)
+        context.stroke(canvasRect.insetBy(dx: 0.5, dy: 0.5))
     }
 
     private func drawSelection(_ layer: CanvasLayer, context: CGContext) {
         context.saveGState()
         context.translateBy(x: layer.center.x, y: layer.center.y); context.rotate(by: layer.rotation * .pi / 180)
         let rect = CGRect(x: -layer.size.width / 2, y: -layer.size.height / 2, width: layer.size.width, height: layer.size.height)
-        let accent = layer.locked ? NSColor.secondaryLabelColor : NSColor.controlAccentColor
+        let accent = layer.locked ? NSColor.secondaryLabelColor : AppPalette.nsAccent
         context.setStrokeColor(accent.cgColor); context.setLineWidth(1.5 / scale)
         context.stroke(rect)
         guard !layer.locked else { context.restoreGState(); return }
@@ -358,7 +492,7 @@ final class CanvasWorkspaceView: NSView {
     override func rightMouseDragged(with event: NSEvent) {
         guard acceptsInteraction, let start = rightClickStart else { return }
         let point = eventPoint(event)
-        if hypot(point.x - start.x, point.y - start.y) >= 5 { rightClickDidDrag = true }
+        if hypot(point.x - start.x, point.y - start.y) >= EditorScroll.rightDragThreshold { rightClickDidDrag = true }
         guard rightClickDidDrag, settings.panMode == .rightMouse else { return }
         pan = CGPoint(x: panStart.x + point.x - start.x, y: panStart.y + point.y - start.y)
         NSCursor.closedHand.set()
@@ -369,7 +503,7 @@ final class CanvasWorkspaceView: NSView {
     override func rightMouseUp(with event: NSEvent) {
         guard let start = rightClickStart else { return }
         let point = eventPoint(event)
-        let isClick = !rightClickDidDrag && hypot(point.x - start.x, point.y - start.y) < 5
+        let isClick = !rightClickDidDrag && hypot(point.x - start.x, point.y - start.y) < EditorScroll.rightDragThreshold
         let clickedID = rightClickLayerID
         finishInteraction(clearKeyboard: false)
         if acceptsInteraction, isClick, bounds.contains(point),
@@ -477,6 +611,10 @@ final class CanvasWorkspaceView: NSView {
     }
 
     private func finishInteraction(clearKeyboard: Bool, commit: Bool = true) {
+        guard interaction != nil || rightClickStart != nil || previewLayer != nil || guideX || guideY else {
+            if clearKeyboard { spacePressed = false }
+            return
+        }
         let finalLayer = previewLayer
         let revision = interactionRevision
         let hadPreview = previewLayer != nil
@@ -555,33 +693,48 @@ final class CanvasWorkspaceView: NSView {
     }
     override func magnify(with event: NSEvent) {
         guard acceptsInteraction, bounds.contains(eventPoint(event)), interaction == nil, rightClickStart == nil else { return }
-        changeZoom(factor: max(0.1, 1 + event.magnification), around: eventPoint(event))
+        changeZoom(factor: EditorScroll.pinchZoom(event), around: eventPoint(event))
     }
     override func scrollWheel(with event: NSEvent) {
         guard acceptsInteraction, bounds.contains(eventPoint(event)), interaction == nil, rightClickStart == nil else { return }
-        // Precise deltas also occur on touch mice. Gesture phases distinguish
-        // continuous gestures; their behavior can be overridden in Settings.
-        let isContinuousGesture = event.hasPreciseScrollingDeltas && (event.phase != [] || event.momentumPhase != [])
-        let behavior = isContinuousGesture ? settings.gestureBehavior : settings.wheelBehavior
-        if behavior == .zoom {
-            let sensitivity = settings.zoomSensitivity.isFinite ? min(3, max(0.25, settings.zoomSensitivity)) : 1
-            let unit: CGFloat = event.hasPreciseScrollingDeltas ? 0.008 : 0.08
-            let direction: CGFloat = settings.reverseZoom ? -1 : 1
-            let exponent = event.scrollingDeltaY * unit * CGFloat(sensitivity) * direction
-            changeZoom(factor: exp(min(2, max(-2, exponent))), around: eventPoint(event))
+        let scroll = EditorScroll(event)
+        if let factor = scroll.canvasZoom(settings) {
+            changeZoom(factor: factor, around: eventPoint(event))
         } else {
-            let factor: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 10
-            pan.x += event.scrollingDeltaX * factor; pan.y += event.scrollingDeltaY * factor
+            pan.x += scroll.panDelta.x; pan.y += scroll.panDelta.y
             needsDisplay = true
             updateSelectionToolbar()
         }
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        canImportDroppedImages ? .copy : []
+        guard canImportDroppedImages else { return [] }
+        if sender.draggingPasteboard.types?.contains(EditorMaterialDragSource.type) == true {
+            guard let batch = EditorMaterialDragSource.batch(from: sender, in: window),
+                  batch.workspace == ProjectOperation.freeCanvas.rawValue,
+                  batch.projectID == materialLibrary?.currentProject?.id else { return [] }
+            return .copy
+        }
+        if let payload = paperDragPayload(from: sender.draggingPasteboard) {
+            if case .item = payload.node { return .copy }
+            return []
+        }
+        return .copy
     }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard canImportDroppedImages else { return false }
+        if let payload = paperDragPayload(from: sender.draggingPasteboard) {
+            return onPaperDrop?(payload) ?? false
+        }
+        let point = canvasPoint(convert(sender.draggingLocation, from: nil))
+        let size = store.document.size
+        let clamped = CGPoint(x: min(size.width, max(0, point.x)), y: min(size.height, max(0, point.y)))
+        if sender.draggingPasteboard.types?.contains(EditorMaterialDragSource.type) == true {
+            guard let materialLibrary, let batch = EditorMaterialDragSource.batch(from: sender, in: window),
+                  let urls = batch.urls(in: materialLibrary, for: .freeCanvas) else { return false }
+            store.importURLs(urls, at: clamped, projectMode: .append)
+            return true
+        }
         let paperType = NSPasteboard.PasteboardType("com.aoipic.paper-url")
         let paperURL = sender.draggingPasteboard.data(forType: paperType)
             .flatMap { String(data: $0, encoding: .utf8) }
@@ -589,11 +742,14 @@ final class CanvasWorkspaceView: NSView {
         let urls = paperURL.map { [$0] } ??
             (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
         guard !urls.isEmpty else { return false }
-        let point = canvasPoint(convert(sender.draggingLocation, from: nil))
-        let size = store.document.size
-        let clamped = CGPoint(x: min(size.width, max(0, point.x)), y: min(size.height, max(0, point.y)))
-        store.importURLs(urls, as: paperURL == nil ? .photo : .paper, at: clamped)
+        store.importURLs(urls, as: paperURL == nil ? .photo : .paper, at: clamped,
+                         paperPlacement: defaultPaperPlacement)
         return true
+    }
+
+    private func paperDragPayload(from pasteboard: NSPasteboard) -> PaperLibraryDragPayload? {
+        guard let data = pasteboard.data(forType: PaperLibraryDragPayload.type) else { return nil }
+        return try? JSONDecoder().decode(PaperLibraryDragPayload.self, from: data)
     }
 
     private var canImportDroppedImages: Bool {
@@ -605,21 +761,35 @@ final class CanvasWorkspaceView: NSView {
     private func updateSelectionToolbar() {
         guard let store, acceptsInteraction, !store.isLoading, !store.isExporting,
               let layer = previewLayer ?? store.selectedLayer,
-              layer.kind == .photo, !layer.locked else {
+              !layer.locked else {
             selectionToolbar?.isHidden = true
             return
         }
-        if selectionToolbar == nil {
+        let hasImage = layer.image != nil
+        if selectionToolbar == nil || selectionToolbarKind != layer.kind
+            || selectionToolbarHasImage != hasImage
+            || selectionToolbarPlacement != layer.paperPlacement {
+            selectionToolbar?.removeFromSuperview()
             let toolbar = CanvasSelectionToolbar(
-                crop: { [weak self] in self?.performPhotoAction(replace: false) },
-                replace: { [weak self] in self?.performPhotoAction(replace: true) },
-                delete: { [weak self] in self?.deleteSelectedPhoto() }
+                kind: layer.kind, hasImage: hasImage, placement: layer.paperPlacement,
+                crop: { [weak self] in self?.performSelectedAction(replace: false) },
+                replace: { [weak self] in self?.performSelectedAction(replace: true) },
+                delete: { [weak self] in self?.deleteSelectedLayer() },
+                fit: { [weak self] in self?.store?.setSelectedPaperPlacement(.contain) },
+                fill: { [weak self] in self?.store?.setSelectedPaperPlacement(.cover) },
+                rotate: { [weak self] in self?.store?.rotateSelectedPaper90() }
             )
             let hostingView = NSHostingView(rootView: toolbar)
             hostingView.sizingOptions = [.intrinsicContentSize]
             addSubview(hostingView, positioned: .above, relativeTo: nil)
             selectionToolbar = hostingView
-            selectionToolbarSize = hostingView.fittingSize
+            let backingScale = window?.backingScaleFactor ?? 2
+            let fittingSize = hostingView.fittingSize
+            selectionToolbarSize = CGSize(width: ceil(fittingSize.width * backingScale) / backingScale,
+                                          height: ceil(fittingSize.height * backingScale) / backingScale)
+            selectionToolbarKind = layer.kind
+            selectionToolbarHasImage = hasImage
+            selectionToolbarPlacement = layer.paperPlacement
         }
         guard let selectionToolbar else { return }
         let toolbarSize = selectionToolbarSize
@@ -647,7 +817,12 @@ final class CanvasWorkspaceView: NSView {
                 if collisionArea(candidate) < collisionArea(frame) { frame = candidate }
             }
         }
-        selectionToolbar.frame = frame
+        var backingFrame = convertToBacking(frame)
+        backingFrame.origin.x.round(.toNearestOrAwayFromZero)
+        backingFrame.origin.y.round(.toNearestOrAwayFromZero)
+        backingFrame.size.width.round(.up)
+        backingFrame.size.height.round(.up)
+        selectionToolbar.frame = convertFromBacking(backingFrame)
         selectionToolbar.isHidden = false
     }
 
@@ -678,42 +853,63 @@ final class CanvasWorkspaceView: NSView {
         return imageRect.union(rotationRect)
     }
 
-    private var editableSelectedPhoto: CanvasLayer? {
+    private var editableSelectedLayer: CanvasLayer? {
         guard acceptsInteraction, !store.isLoading, !store.isExporting,
-              let layer = store.selectedLayer, layer.kind == .photo, !layer.locked else { return nil }
+              let layer = store.selectedLayer, !layer.locked else { return nil }
         return layer
     }
 
-    private func performPhotoAction(replace: Bool) {
-        guard let layer = editableSelectedPhoto else { return }
-        if replace { onReplace?(layer) } else { onCrop?(layer) }
+    private func performSelectedAction(replace: Bool) {
+        guard let layer = editableSelectedLayer else { return }
+        if replace { onReplace?(layer) }
+        else if layer.kind == .photo { onCrop?(layer) }
     }
 
-    private func deleteSelectedPhoto() {
-        guard editableSelectedPhoto != nil else { return }
+    private func deleteSelectedLayer() {
+        guard editableSelectedLayer != nil else { return }
         store.deleteSelected()
         updateSelectionToolbar()
     }
 }
 
 private struct CanvasSelectionToolbar: View {
+    let kind: CanvasLayerKind
+    let hasImage: Bool
+    let placement: CanvasPaperPlacement?
     var crop: () -> Void
     var replace: () -> Void
     var delete: () -> Void
+    var fit: () -> Void
+    var fill: () -> Void
+    var rotate: () -> Void
 
     var body: some View {
-        HStack(spacing: 7) {
-            Button(action: crop) { Image(systemName: "crop") }
-                .accessibilityLabel("裁剪与水印").help("编辑这张照片的裁剪和水印")
-            Button(action: replace) { Image(systemName: "photo.badge.arrow.down") }
-                .accessibilityLabel("替换照片").help("替换这张照片")
-            Button(role: .destructive, action: delete) { Image(systemName: "trash") }
-                .accessibilityLabel("删除照片").help("删除这张照片")
+        HStack(spacing: 2) {
+            if kind == .photo {
+                SelectedImageToolbarButton(symbol: "crop", title: "裁剪与水印",
+                                           hint: "裁剪图片或添加水印", action: crop)
+            } else if hasImage {
+                SelectedImageToolbarMode(first: "完整", second: "铺满",
+                                         selected: placement == .contain ? 0 : placement == .cover ? 1 : nil) {
+                    if $0 == 0 { fit() } else { fill() }
+                }
+                .accessibilityLabel("纸张适配")
+                .help("完整适配或铺满画布")
+                SelectedImageToolbarButton(symbol: "rotate.right", title: "旋转纸张 90 度",
+                                           hint: "顺时针旋转纸张 90 度", action: rotate)
+            }
+            SelectedImageToolbarButton(symbol: "photo.badge.arrow.down",
+                                       title: kind == .photo ? "替换照片" : "替换纸张",
+                                       hint: kind == .photo ? "切换图片" : "替换这张纸张", action: replace)
+            SelectedImageToolbarButton(symbol: "trash",
+                                       title: kind == .photo ? "删除照片" : "删除纸张",
+                                       hint: kind == .photo ? "从画布中删除图片" : "删除这张纸张",
+                                       destructive: true, action: delete)
         }
         .modifier(SelectedImageToolbarChrome())
         .fixedSize()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("所选照片快捷操作")
+        .accessibilityLabel(kind == .photo ? "所选照片快捷操作" : "所选纸张快捷操作")
     }
 }
 
@@ -731,6 +927,13 @@ private struct CanvasSelectionToolbar: View {
         if layer.kind == .photo {
             addItem(withTitle: "裁剪与水印…", action: #selector(cropPhoto), keyEquivalent: "")
             addItem(withTitle: "替换照片…", action: #selector(replacePhoto), keyEquivalent: "")
+        } else {
+            if layer.image != nil {
+                addItem(withTitle: "完整适配", action: #selector(fitPaper), keyEquivalent: "")
+                addItem(withTitle: "铺满画布", action: #selector(fillPaper), keyEquivalent: "")
+                addItem(withTitle: "顺时针旋转 90 度", action: #selector(rotatePaper), keyEquivalent: "")
+            }
+            addItem(withTitle: "替换纸张…", action: #selector(replacePaper), keyEquivalent: "")
         }
         addItem(withTitle: "删除", action: #selector(deleteLayer), keyEquivalent: "")
         items.forEach { item in item.target = self; item.isEnabled = canMutate }
@@ -752,6 +955,30 @@ private struct CanvasSelectionToolbar: View {
 
     @objc private func replacePhoto() {
         guard canMutate, let layer = currentLayer, layer.kind == .photo else { return }
+        store?.selectedID = layer.id
+        onReplace(layer)
+    }
+
+    @objc private func fitPaper() {
+        guard canMutate, currentLayer?.kind == .paper else { return }
+        store?.selectedID = layerID
+        store?.setSelectedPaperPlacement(.contain)
+    }
+
+    @objc private func fillPaper() {
+        guard canMutate, currentLayer?.kind == .paper else { return }
+        store?.selectedID = layerID
+        store?.setSelectedPaperPlacement(.cover)
+    }
+
+    @objc private func rotatePaper() {
+        guard canMutate, currentLayer?.kind == .paper else { return }
+        store?.selectedID = layerID
+        store?.rotateSelectedPaper90()
+    }
+
+    @objc private func replacePaper() {
+        guard canMutate, let layer = currentLayer, layer.kind == .paper else { return }
         store?.selectedID = layer.id
         onReplace(layer)
     }

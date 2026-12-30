@@ -4,14 +4,20 @@ library_project_root="$(cd "$(dirname "$0")/.." && pwd)"
 library_test_dir="$(mktemp -d /tmp/aoistitcher-library-tests.XXXXXX)"
 trap 'rm -rf "$library_test_dir"' EXIT
 
-# Compile the source graph, then run data, rendering, SwiftUI layout and native toolbar regressions.
-# Toolbar checks create an undisplayed window; nothing captures the screen or touches the real library.
+# Compile the source graph, then check data, rendering, SwiftUI layout, navigation and file panels.
+# UI checks use hidden or transparent test windows and disposable project directories.
 cat > "$library_test_dir/ProjectLibraryTestMain.swift" <<'SWIFT'
 import Foundation
 
 @main struct ProjectLibraryTestMain {
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
+        let settingsPresentationChecks = try await SettingsPresentationRegressionTests.run()
+        print("Settings presentation: \(settingsPresentationChecks) checks passed")
+        let controlChecks = try await AppValueControlsRegressionTests.run()
+        print("Slider and switch interactions: \(controlChecks) checks passed")
+        let guideChecks = try GuideRegressionTests.run()
+        print("Interactive setup: \(guideChecks) checks passed")
         let checks = try await ProjectLibraryRegressionTests.run()
         print("Project library: \(checks) checks passed")
         let sourceChecks = try await ProjectSourceLocationRegressionTests.run()
@@ -40,10 +46,18 @@ import Foundation
         print("Thumbnail scoped updates: \(scopeChecks) checks passed")
         let preferenceChecks = try PreferencesRegressionTests.run()
         print("Preferences: \(preferenceChecks) checks passed")
+        let settingsChecks = try await SettingsRegressionTests.run()
+        print("Settings and safe exit: \(settingsChecks) checks passed")
         let sidebarChecks = try await SidebarOverlayScrollRegressionTests.run()
         print("Sidebar overlay scrolling: \(sidebarChecks) checks passed")
+        let canvasPresentationChecks = try CanvasPresentationRegressionTests.run()
+        print("Canvas presentation: \(canvasPresentationChecks) checks passed")
+        let editorChecks = try await EditorMaterialRegressionTests.run()
+        print("Editor materials: \(editorChecks) checks passed")
         let navigationChecks = try ProjectWindowNavigationRegressionTests.run()
         print("Window navigation: \(navigationChecks) checks passed")
+        let filePanelChecks = try AppFilePanelsRegressionTests.run()
+        print("Chinese file operations: \(filePanelChecks) checks passed")
     }
 }
 SWIFT
@@ -75,8 +89,15 @@ xcrun swiftc -parse-as-library -swift-version 5 -default-isolation MainActor \
     "$library_project_root/Tests/ProjectThumbnailRenderingRegressionTests.swift" \
     "$library_project_root/Tests/ProjectThumbnailScopeRegressionTests.swift" \
     "$library_project_root/Tests/PreferencesRegressionTests.swift" \
+    "$library_project_root/Tests/SettingsRegressionTests.swift" \
+    "$library_project_root/Tests/SettingsPresentationRegressionTests.swift" \
+    "$library_project_root/Tests/AppValueControlsRegressionTests.swift" \
+    "$library_project_root/Tests/GuideRegressionTests.swift" \
     "$library_project_root/Tests/SidebarOverlayScrollRegressionTests.swift" \
+    "$library_project_root/Tests/CanvasPresentationRegressionTests.swift" \
+    "$library_project_root/Tests/EditorMaterialRegressionTests.swift" \
     "$library_project_root/Tests/ProjectWindowNavigationRegressionTests.swift" \
+    "$library_project_root/Tests/AppFilePanelsRegressionTests.swift" \
     "$library_test_dir/ProjectLibraryTestMain.swift" \
     -o "$library_test_dir/project-library-tests"
 "$library_test_dir/project-library-tests"

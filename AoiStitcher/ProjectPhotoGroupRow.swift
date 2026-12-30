@@ -15,7 +15,6 @@ struct ProjectPhotoGroupRow: View {
     let isActive: Bool
     let canMoveUp: Bool
     let canMoveDown: Bool
-    let badges: [UUID: String]
     let onChoose: () -> Void
     let onClearSelection: () -> Void
     let onFocus: () -> Void
@@ -29,6 +28,7 @@ struct ProjectPhotoGroupRow: View {
     let onDropGroup: (UUID, Bool) -> Bool
     let onAssetDropTargetChange: (Bool) -> Void
     var operations: [ProjectOperation] = ProjectOperation.allCases
+    var onGather: (Set<UUID>) -> Void = { _ in }
     @State private var focusRequest = 0
 
     private var layout: ProjectMaterialLayout { ProjectMaterialLayout(thumbnailSize: thumbnailSize) }
@@ -50,12 +50,13 @@ struct ProjectPhotoGroupRow: View {
                     viewZoom: .constant(1), fitRequest: 0,
                     thumbnails: thumbnails,
                     assetURLs: Dictionary(uniqueKeysWithValues: members.map { ($0.id, library.assetURL($0)) }),
-                    isActive: isActive, badges: badges,
+                    isActive: isActive,
                     onMove: reorderMembers,
                     onImport: { _, _ in }, onActivate: { _ in },
                     onThumbnailDemand: reportVisible,
                     operations: operations,
                     onSend: onSend,
+                    onGather: { ids, _ in onGather(ids) },
                     onRemove: library.returnAssetsToMaterials,
                     onImportPanel: library.importPanel,
                     onUndo: library.undoLastEdit,
@@ -64,7 +65,7 @@ struct ProjectPhotoGroupRow: View {
                     onGroupChoose: { onChoose(); focusRequest += 1 },
                     onGroupClearSelection: onClearSelection,
                     isGroupSelected: isSelected,
-                    groupDragID: group.id,
+                    groupDragID: group.id, groupLibrary: library,
                     onGroupDragBegan: onGroupDragBegan,
                     onGroupDragEnded: onGroupDragEnded,
                     onGroupDragHover: onGroupDragHover,
@@ -74,16 +75,16 @@ struct ProjectPhotoGroupRow: View {
                     focusRequest: focusRequest
                 )
         }.frame(height: layout.groupRowHeight)
-        .background(Color(nsColor: .controlBackgroundColor), in: Self.outline)
+        .background(AppPalette.surface, in: Self.outline)
         .clipShape(Self.outline)
         .overlay {
             ZStack {
-                Self.outline.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                Self.outline.strokeBorder(AppPalette.border, lineWidth: 1)
                 if showDropLineBefore {
-                    Rectangle().fill(Color.accentColor).frame(height: 3).frame(maxHeight: .infinity, alignment: .top)
+                    Rectangle().fill(AppPalette.accent).frame(height: 3).frame(maxHeight: .infinity, alignment: .top)
                 }
                 if showDropLineAfter {
-                    Rectangle().fill(Color.accentColor).frame(height: 3).frame(maxHeight: .infinity, alignment: .bottom)
+                    Rectangle().fill(AppPalette.accent).frame(height: 3).frame(maxHeight: .infinity, alignment: .bottom)
                 }
             }.allowsHitTesting(false)
         }

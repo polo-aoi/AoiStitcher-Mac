@@ -29,6 +29,10 @@ nonisolated enum DragPanMode: String, Codable, CaseIterable, Identifiable {
 
     var id: String { rawValue }
     var title: String { self == .rightMouse ? "鼠标右键" : "键盘快捷键 + 左键" }
+
+    func dragDescription(key: LongStitchPanKey) -> String {
+        self == .rightMouse ? "右键拖动" : "\(key.title) + 左键拖动"
+    }
 }
 
 nonisolated enum LongStitchPanKey: String, Codable, CaseIterable, Identifiable {
@@ -52,33 +56,6 @@ nonisolated enum LongStitchPanKey: String, Codable, CaseIterable, Identifiable {
         case .control: return .control
         }
     }
-}
-
-nonisolated enum LongStitchZoomModifier: String, Codable, CaseIterable, Identifiable {
-    case option, command, control
-
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .option: return "Option ⌥"
-        case .command: return "Command ⌘"
-        case .control: return "Control ⌃"
-        }
-    }
-    var flags: NSEvent.ModifierFlags {
-        switch self {
-        case .option: return .option
-        case .command: return .command
-        case .control: return .control
-        }
-    }
-}
-
-nonisolated enum LongStitchWheelMode: String, Codable, CaseIterable, Identifiable {
-    case zoom, scroll
-
-    var id: String { rawValue }
-    var title: String { self == .zoom ? "滚轮缩放" : "滚轮滚动" }
 }
 
 nonisolated struct LongStitchMargin: Codable, Equatable {
@@ -161,6 +138,9 @@ nonisolated struct LongStitchMargin: Codable, Equatable {
 }
 
 nonisolated struct LongStitchSettings: Codable, Equatable {
+    static let defaultExportPixels = 1440
+    static let defaultWheelBehavior: CanvasScrollBehavior = .pan
+
     var direction: LongStitchDirection = .vertical
     var spacing: Double = 20
     var top = LongStitchMargin()
@@ -169,26 +149,46 @@ nonisolated struct LongStitchSettings: Codable, Equatable {
     var right = LongStitchMargin()
     /// Kept only to decode and migrate the former single-watermark preference.
     var watermarkNote = ""
-    var exportShortEdge = "2560"
+    var exportPixels: String
+    var exportEdge: ExportEdge = .short
     var exportPNG = true
     var panMode: DragPanMode = .rightMouse
     var rightMousePanEnabled: Bool { panMode == .rightMouse }
     var keyboardPanEnabled: Bool { panMode == .keyboard }
     var panKey: LongStitchPanKey = .space
-    var zoomModifier: LongStitchZoomModifier = .option
-    var wheelMode: LongStitchWheelMode = .zoom
+    var wheelBehavior: CanvasScrollBehavior
+    var gestureBehavior: CanvasScrollBehavior = .pan
     var zoomSensitivity: Double = 1
+    var reverseZoom = false
+
+    var interaction: CanvasInteractionSettings {
+        get {
+            CanvasInteractionSettings(wheelBehavior: wheelBehavior, gestureBehavior: gestureBehavior,
+                                      zoomSensitivity: zoomSensitivity, reverseZoom: reverseZoom,
+                                      panMode: panMode, panKey: panKey)
+        }
+        set {
+            panMode = newValue.panMode
+            panKey = newValue.panKey
+            wheelBehavior = newValue.wheelBehavior
+            gestureBehavior = newValue.gestureBehavior
+            zoomSensitivity = newValue.zoomSensitivity
+            reverseZoom = newValue.reverseZoom
+        }
+    }
 
     init(direction: LongStitchDirection = .vertical, spacing: Double = 20,
          top: LongStitchMargin = LongStitchMargin(),
          bottom: LongStitchMargin = LongStitchMargin(isEnabled: true),
          left: LongStitchMargin = LongStitchMargin(),
          right: LongStitchMargin = LongStitchMargin(), watermarkNote: String = "",
-         exportShortEdge: String = "2560", exportPNG: Bool = true,
+         exportPixels: String = String(LongStitchSettings.defaultExportPixels),
+         exportEdge: ExportEdge = .short, exportPNG: Bool = true,
          panMode: DragPanMode = .rightMouse,
          panKey: LongStitchPanKey = .space,
-         zoomModifier: LongStitchZoomModifier = .option,
-         wheelMode: LongStitchWheelMode = .zoom, zoomSensitivity: Double = 1) {
+         wheelBehavior: CanvasScrollBehavior = LongStitchSettings.defaultWheelBehavior,
+         gestureBehavior: CanvasScrollBehavior = .pan,
+         zoomSensitivity: Double = 1, reverseZoom: Bool = false) {
         self.direction = direction
         self.spacing = spacing
         self.top = top
@@ -196,12 +196,14 @@ nonisolated struct LongStitchSettings: Codable, Equatable {
         self.left = left
         self.right = right
         self.watermarkNote = watermarkNote
-        self.exportShortEdge = exportShortEdge
+        self.exportPixels = exportPixels
+        self.exportEdge = exportEdge
         self.exportPNG = exportPNG
         self.panMode = panMode
         self.panKey = panKey
-        self.zoomModifier = zoomModifier
-        self.wheelMode = wheelMode
+        self.wheelBehavior = wheelBehavior
+        self.gestureBehavior = gestureBehavior
+        self.reverseZoom = reverseZoom
         self.zoomSensitivity = zoomSensitivity
     }
 
@@ -227,22 +229,43 @@ nonisolated struct LongStitchSettings: Codable, Equatable {
     func sanitized() -> LongStitchSettings {
         var value = self
         value.spacing = longStitchClamp(spacing, to: 0...16_384, fallback: 20)
-        value.zoomSensitivity = longStitchClamp(zoomSensitivity, to: 0.25...2, fallback: 1)
+        value.zoomSensitivity = longStitchClamp(zoomSensitivity, to: 0.25...3, fallback: 1)
         for edge in LongStitchEdge.allCases { value[edge] = self[edge].sanitized() }
         // Keep text edits, including an empty field, so the UI can validate them.
         return value
     }
 
-    var validatedExportShortEdge: Int? {
-        guard let value = Int(exportShortEdge.trimmingCharacters(in: .whitespacesAndNewlines)),
+    var validatedExportPixels: Int? {
+        guard let value = Int(exportPixels.trimmingCharacters(in: .whitespacesAndNewlines)),
               (1...16_384).contains(value) else { return nil }
         return value
     }
 
+    mutating func restoreLayoutDefaults() {
+        let defaults = Self()
+        direction = defaults.direction
+        spacing = defaults.spacing
+        top = defaults.top
+        bottom = defaults.bottom
+        left = defaults.left
+        right = defaults.right
+    }
+
+    mutating func restoreInteractionDefaults() {
+        interaction = Self().interaction
+    }
+
+    mutating func restoreExportDefaults() {
+        let defaults = Self()
+        exportPixels = defaults.exportPixels
+        exportEdge = defaults.exportEdge
+        exportPNG = defaults.exportPNG
+    }
+
     private enum CodingKeys: String, CodingKey {
         case direction, spacing, top, bottom, left, right, watermarkNote
-        case exportShortEdge, exportPNG, rightMousePanEnabled, keyboardPanEnabled
-        case panMode, panKey, zoomModifier, wheelMode, zoomSensitivity
+        case exportPixels, exportShortEdge, exportEdge, exportPNG, rightMousePanEnabled, keyboardPanEnabled
+        case panMode, panKey, wheelMode, gestureBehavior, zoomSensitivity, reverseZoom
     }
 
     init(from decoder: Decoder) throws {
@@ -255,7 +278,10 @@ nonisolated struct LongStitchSettings: Codable, Equatable {
         left = try container.decodeIfPresent(LongStitchMargin.self, forKey: .left) ?? LongStitchMargin()
         right = try container.decodeIfPresent(LongStitchMargin.self, forKey: .right) ?? LongStitchMargin()
         watermarkNote = try container.decodeIfPresent(String.self, forKey: .watermarkNote) ?? ""
-        exportShortEdge = try container.decodeIfPresent(String.self, forKey: .exportShortEdge) ?? "2560"
+        exportPixels = try container.decodeIfPresent(String.self, forKey: .exportPixels)
+            ?? container.decodeIfPresent(String.self, forKey: .exportShortEdge)
+            ?? String(Self.defaultExportPixels)
+        exportEdge = try container.decodeIfPresent(ExportEdge.self, forKey: .exportEdge) ?? .short
         exportPNG = try container.decodeIfPresent(Bool.self, forKey: .exportPNG) ?? true
         if let mode = try container.decodeIfPresent(DragPanMode.self, forKey: .panMode) {
             panMode = mode
@@ -267,8 +293,14 @@ nonisolated struct LongStitchSettings: Codable, Equatable {
             panMode = !rightMouse && keyboard ? .keyboard : .rightMouse
         }
         panKey = try container.decodeIfPresent(LongStitchPanKey.self, forKey: .panKey) ?? .space
-        zoomModifier = try container.decodeIfPresent(LongStitchZoomModifier.self, forKey: .zoomModifier) ?? .option
-        wheelMode = try container.decodeIfPresent(LongStitchWheelMode.self, forKey: .wheelMode) ?? .zoom
+        // Keep the original wheelMode wire values so older builds can still read the layout.
+        switch try container.decodeIfPresent(String.self, forKey: .wheelMode) {
+        case "scroll", "pan": wheelBehavior = .pan
+        case "zoom": wheelBehavior = .zoom
+        default: wheelBehavior = Self.defaultWheelBehavior
+        }
+        gestureBehavior = try container.decodeIfPresent(CanvasScrollBehavior.self, forKey: .gestureBehavior) ?? .pan
+        reverseZoom = try container.decodeIfPresent(Bool.self, forKey: .reverseZoom) ?? false
         zoomSensitivity = try container.decodeIfPresent(Double.self, forKey: .zoomSensitivity) ?? 1
     }
 
@@ -281,13 +313,55 @@ nonisolated struct LongStitchSettings: Codable, Equatable {
         try container.encode(left, forKey: .left)
         try container.encode(right, forKey: .right)
         try container.encode(watermarkNote, forKey: .watermarkNote)
-        try container.encode(exportShortEdge, forKey: .exportShortEdge)
+        try container.encode(exportPixels, forKey: .exportPixels)
+        try container.encode(exportEdge, forKey: .exportEdge)
         try container.encode(exportPNG, forKey: .exportPNG)
         try container.encode(panMode, forKey: .panMode)
         try container.encode(panKey, forKey: .panKey)
-        try container.encode(zoomModifier, forKey: .zoomModifier)
-        try container.encode(wheelMode, forKey: .wheelMode)
+        try container.encode(wheelBehavior == .pan ? "scroll" : "zoom", forKey: .wheelMode)
+        try container.encode(gestureBehavior, forKey: .gestureBehavior)
+        try container.encode(reverseZoom, forKey: .reverseZoom)
         try container.encode(zoomSensitivity, forKey: .zoomSensitivity)
+    }
+}
+
+/// The shortcuts use the four existing margins. Opening an older layout never rewrites it.
+nonisolated enum LongStitchMarginMode: String, CaseIterable {
+    case off = "无"
+    case bottom = "仅底部"
+    case uniform = "四边等宽"
+    case custom = "自定义"
+}
+
+nonisolated extension LongStitchSettings {
+    var marginMode: LongStitchMarginMode {
+        let enabled = LongStitchEdge.allCases.filter { self[$0].isEnabled }
+        if enabled.isEmpty { return .off }
+        if enabled == [.bottom] { return .bottom }
+        if enabled.count == LongStitchEdge.allCases.count,
+           enabled.allSatisfy({ self[$0].size == bottom.size }) { return .uniform }
+        return .custom
+    }
+
+    var watermarkEdges: [LongStitchEdge] {
+        LongStitchEdge.allCases.filter { self[$0].isEnabled && self[$0].size > 0 }
+    }
+
+    mutating func applyMarginMode(_ mode: LongStitchMarginMode) {
+        guard mode != .custom, mode != marginMode else { return }
+        let reference = watermarkEdges.contains(.bottom) ? .bottom : watermarkEdges.first ?? .bottom
+        let width = self[reference].size > 0 ? self[reference].size : LongStitchMargin().size
+        for edge in LongStitchEdge.allCases {
+            self[edge].isEnabled = mode == .uniform || (mode == .bottom && edge == .bottom)
+            if mode == .uniform || (mode == .bottom && edge == .bottom && bottom.size <= 0) {
+                self[edge].size = width
+            }
+        }
+    }
+
+    mutating func setUniformMarginSize(_ size: Double) {
+        let width = longStitchClamp(size, to: 0...16_384, fallback: bottom.size).rounded()
+        for edge in LongStitchEdge.allCases { self[edge].size = width }
     }
 }
 
@@ -315,6 +389,7 @@ final class LongStitchPreferences: ObservableObject {
     let library: WatermarkLibraryStore
     private let legacyWatermarkURL: URL?
     private var libraryObservation: AnyCancellable?
+    private var libraryItemsObservation: AnyCancellable?
     private var libraryErrorObservation: AnyCancellable?
     private var terminationObserver: NSObjectProtocol?
     private var scheduledSettingsSave: DispatchWorkItem?
@@ -327,14 +402,16 @@ final class LongStitchPreferences: ObservableObject {
         self.legacyWatermarkURL = legacyWatermarkURL
         if let data = defaults.data(forKey: Self.settingsKey),
            let decoded = try? JSONDecoder().decode(LongStitchSettings.self, from: data) {
-            settings = decoded.sanitized()
+            var loaded = decoded.sanitized()
+            if loaded.validatedExportPixels == nil { loaded.exportPixels = LongStitchSettings().exportPixels }
+            settings = loaded
         } else {
             settings = LongStitchSettings()
         }
         libraryObservation = self.library.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        libraryErrorObservation = self.library.$loadError.compactMap { $0 }.sink { [weak self] error in
+        libraryErrorObservation = self.library.$loadError.sink { [weak self] error in
             self?.libraryError = error
         }
         terminationObserver = NotificationCenter.default.addObserver(
@@ -347,6 +424,22 @@ final class LongStitchPreferences: ObservableObject {
             }
         }
         migrateLegacyWatermarkIfNeeded()
+        self.library.observeChanges()
+        libraryItemsObservation = self.library.$items.sink { [weak self] rows in
+            guard let self, self.library.loadError == nil else { return }
+            // An offline pre-upgrade library may be imported on a later launch.
+            if self.library.directory == WatermarkLocation.directory,
+               !FileManager.default.fileExists(atPath: self.library.directory.appendingPathComponent(".managed-v1").path) { return }
+            let ids = Set(rows.map(\.id))
+            var next = self.settings
+            for edge in LongStitchEdge.allCases {
+                if let id = next[edge].watermarkID, !ids.contains(id) {
+                    next[edge].watermarkID = nil
+                    next[edge].usesWatermark = false
+                }
+            }
+            if next != self.settings { self.settings = next }
+        }
     }
 
     deinit {
@@ -430,6 +523,39 @@ final class LongStitchPreferences: ObservableObject {
 
     func restoreDefaults() {
         settings = LongStitchSettings()
+        persistRestoredSettings()
+    }
+
+    func restoreLayoutDefaults() {
+        var next = settings
+        next.restoreLayoutDefaults()
+        settings = next
+        persistRestoredSettings()
+    }
+
+    func restoreInteractionDefaults() {
+        var next = settings
+        next.restoreInteractionDefaults()
+        settings = next
+        persistRestoredSettings()
+    }
+
+    func restoreExportDefaults() {
+        var next = settings
+        next.restoreExportDefaults()
+        settings = next
+        persistRestoredSettings()
+    }
+
+    func restorePreferenceDefaults() {
+        var next = settings
+        next.restoreInteractionDefaults()
+        next.restoreExportDefaults()
+        settings = next
+        persistRestoredSettings()
+    }
+
+    private func persistRestoredSettings() {
         do {
             try flushSettings()
             libraryError = library.loadError
@@ -516,9 +642,7 @@ final class LongStitchPreferences: ObservableObject {
     }
 
     private static var defaultLegacyWatermarkURL: URL {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return support.appendingPathComponent("aoipic/LongStitch/watermark.png")
+        LibraryEnvironment.migrationParent.appendingPathComponent("aoipic/LongStitch/watermark.png")
     }
 }
 
@@ -529,16 +653,17 @@ nonisolated enum LongStitchPreferencesError: LocalizedError {
 }
 
 /// All rectangles use output pixels and a top-left origin. Four outer margins
-/// never enter the calculation of the photograph content's short edge.
+/// never enter the calculation of the photograph content's selected edge.
 nonisolated struct LongStitchLayout {
     var photoRects: [CGRect]
     var contentRect: CGRect
     var canvasSize: CGSize
     var marginRects: [LongStitchEdge: CGRect]
+    var sizingError: String? = nil
 
     init(aspects: [CGFloat], settings: LongStitchSettings) {
         let settings = settings.sanitized()
-        let target = CGFloat(settings.validatedExportShortEdge ?? 2560)
+        let target = CGFloat(settings.validatedExportPixels ?? LongStitchSettings.defaultExportPixels)
         let spacing = CGFloat(settings.spacing)
         let factors = aspects.map { aspect -> CGFloat in
             let safeAspect = aspect.isFinite && aspect > 0 ? aspect : 1
@@ -546,10 +671,19 @@ nonisolated struct LongStitchLayout {
         }
         let totalFactor = factors.reduce(0, +)
         let totalSpacing = CGFloat(max(0, factors.count - 1)) * spacing
-        // Usually the cross-axis is the short edge. A single wide photograph,
-        // or a short row of portrait photographs, can make the main axis shorter.
-        let cross = totalFactor > 0 ? max(target, (target - totalSpacing) / totalFactor) : target
-        let main = totalFactor * cross + totalSpacing
+        // Spacing is measured in output pixels. The selected edge applies to the
+        // photo area; margins are added only after its dimensions are resolved.
+        let candidate = totalFactor > 0 ? (target - totalSpacing) / totalFactor : target
+        let cross = settings.exportEdge == .short ? max(target, candidate) : max(1, min(target, candidate))
+        var main = totalFactor * cross + totalSpacing
+        if abs(main - target) < 0.001 { main = target }
+        if settings.exportEdge == .long && !aspects.isEmpty {
+            if totalSpacing >= target {
+                sizingError = "照片间距总和已达到长边像素，请减小间距或增大长边像素。"
+            } else if candidate < 1 {
+                sizingError = "长边像素过小，无法容纳当前照片和间距。"
+            }
+        }
         let contentSize = settings.direction.isVertical
             ? CGSize(width: cross, height: main)
             : CGSize(width: main, height: cross)
@@ -561,6 +695,13 @@ nonisolated struct LongStitchLayout {
         contentRect = CGRect(x: left, y: top, width: contentSize.width, height: contentSize.height)
         canvasSize = CGSize(width: ceil(left + contentSize.width + right),
                             height: ceil(top + contentSize.height + bottom))
+        if sizingError == nil && !aspects.isEmpty &&
+            (!canvasSize.width.isFinite || !canvasSize.height.isFinite ||
+             canvasSize.width > CGFloat(LongStitchRenderer.maximumDimension) ||
+             canvasSize.height > CGFloat(LongStitchRenderer.maximumDimension) ||
+             canvasSize.width * canvasSize.height > CGFloat(LongStitchRenderer.maximumPixelCount)) {
+            sizingError = "最终尺寸超过 6400 万像素或单边 131072 像素，请减小导出像素或留白。"
+        }
         marginRects = [
             .top: CGRect(x: 0, y: 0, width: canvasSize.width, height: top),
             .bottom: CGRect(x: 0, y: contentRect.maxY,
@@ -651,9 +792,9 @@ nonisolated enum LongStitchRenderer {
 
     static func render(images: [NSImage], layout: LongStitchLayout,
                        settings: LongStitchSettings,
-                       watermarks: [LongStitchEdge: NSImage]) throws -> NSImage {
+                       watermarks: [LongStitchEdge: NSImage], sources: [PhotoSource?] = []) throws -> NSImage {
         let size = layout.canvasSize
-        guard !images.isEmpty, images.count == layout.photoRects.count,
+        guard layout.sizingError == nil, !images.isEmpty, images.count == layout.photoRects.count,
               size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else {
             throw LongStitchRenderError.invalidSize
         }
@@ -675,11 +816,15 @@ nonisolated enum LongStitchRenderer {
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         for (index, image) in images.enumerated() {
-            guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                throw LongStitchRenderError.cannotReadImage(index)
+            try autoreleasepool {
+                let pixels: CGImage
+                if sources.indices.contains(index), let source = sources[index] {
+                    pixels = try source.pixels()
+                } else if let raster = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    pixels = raster
+                } else { throw LongStitchRenderError.cannotReadImage(index) }
+                context.draw(pixels, in: bitmapRect(layout.photoRects[index], height: CGFloat(height)))
             }
-            let rect = layout.photoRects[index]
-            context.draw(pixels, in: bitmapRect(rect, height: CGFloat(height)))
         }
         let safeSettings = settings.sanitized()
         for edge in LongStitchEdge.allCases {

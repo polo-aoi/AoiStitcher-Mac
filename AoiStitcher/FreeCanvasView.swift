@@ -7,68 +7,124 @@ private struct CanvasCropSession: Identifiable {
     var item: StitchItem
 }
 
+private struct FreeCanvasExportControls: View {
+    let isExporting: Bool
+    let disabled: Bool
+    let exportDisabled: Bool
+    let isActive: Bool
+    let logicalSize: CGSize
+    let clear: () -> Void
+    let export: () -> Void
+
+    var body: some View {
+        EditorActionBar(isExporting: isExporting, disabled: disabled, exportDisabled: exportDisabled,
+                        clear: clear, export: export,
+                        settingsControl: EditorSettingsPanelButton(
+                            isEnabled: isActive && !isExporting,
+                            contentRevision: "\(logicalSize.width):\(logicalSize.height)",
+                            panelSize: CGSize(width: 340, height: 310),
+                            content: { dismiss in
+                                ExportSettingsView(workspace: .freeCanvas, logicalSize: logicalSize, onDone: dismiss)
+                            }))
+    }
+}
+
 struct FreeCanvasView: View {
     @ObservedObject var store: CanvasStore
     var isActive: Bool
     @EnvironmentObject private var projectLibrary: ProjectLibraryStore
     @EnvironmentObject private var projectBridge: ProjectEditorBridge
-    @AppStorage("colorSchemeStyle") private var theme = 1
-    @AppStorage("exportWidth") private var exportWidth = AppPreferences.defaultExportWidth
-    @AppStorage("exportPNG") private var exportPNG = AppPreferences.defaultExportPNG
-    @AppStorage("lastExportDir") private var lastExportDir = ""
+    @AppStorage("colorSchemeStyle") private var theme = AppPreferences.defaultTheme
+    @AppStorage(AppPreferences.lastExportFolderKey) private var lastExportDir = ""
     @AppStorage(AppPreferences.canvasWheelBehaviorKey) private var wheelBehavior: CanvasScrollBehavior = .zoom
     @AppStorage(AppPreferences.canvasGestureBehaviorKey) private var gestureBehavior: CanvasScrollBehavior = .pan
     @AppStorage(AppPreferences.canvasZoomSensitivityKey) private var zoomSensitivity = 1.0
     @AppStorage(AppPreferences.canvasReverseZoomKey) private var reverseZoom = false
     @AppStorage(AppPreferences.canvasPanModeKey) private var panMode: DragPanMode = .rightMouse
     @AppStorage(AppPreferences.canvasPanKeyKey) private var panKey: LongStitchPanKey = .space
+    @AppStorage(AppPreferences.canvasPaperPlacementKey) private var paperPlacement: CanvasPaperPlacement = .contain
     @State private var layoutMargin: CGFloat = 40
     @State private var layoutGap: CGFloat = 24
     @State private var isAdjustingGap = false
     @State private var hasStartedGapChange = false
-    @State private var showingExportSettings = false
     @State private var exportedFile: String?
     @State private var showingMissingBackgroundAlert = false
     @State private var cropSession: CanvasCropSession?
-    @StateObject private var paperLibrary = PaperLibraryStore()
+    @ObservedObject var paperLibrary: PaperLibraryStore = .shared
+    var paperDefaults: UserDefaults = .standard
+    @State private var recentPaperIDs: [UUID] = []
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar
-                .frame(width: EditorStyle.sidebarWidth)
-                .background(Color(NSColor.windowBackgroundColor))
-            Divider()
             VStack(spacing: 0) {
                 workspaceToolbar
                 Divider()
                 ZStack {
                     CanvasWorkspace(store: store, isActive: isActive, settings: interactionSettings,
-                                    onCrop: startCrop, onReplace: chooseReplacement)
-                    if store.document.layers.isEmpty {
+                                    materialLibrary: projectLibrary,
+                                    defaultPaperPlacement: paperPlacement,
+                                    onCrop: startCrop, onReplace: chooseReplacement,
+                                    onPaperDrop: { payload in
+                                        guard payload.directory.standardizedFileURL == paperLibrary.directory,
+                                              case .item(let id) = payload.node,
+                                              let item = paperLibrary.items.first(where: { $0.id == id }) else { return false }
+                                        usePaper(item, addingLayer: true)
+                                        return true
+                                    })
+                    if !store.document.showsCanvas {
                         EditorEmptyState()
                     }
                     if store.isLoading {
                         VStack {
                             HStack(spacing: 8) { ProgressView().controlSize(.small); Text("正在读取照片…") }
-                                .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                                .padding(12).background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 8))
                             Spacer()
                         }.padding(16).allowsHitTesting(false)
                     }
                 }.clipped()
-                if !store.document.layers.isEmpty {
+                if store.document.showsCanvas {
                     Text(interactionSettings.hint)
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(AppPalette.background)
                 }
             }
+            Divider()
+            sidebar
+                .frame(width: EditorStyle.sidebarWidth)
+                .background(AppPalette.background)
         }
-        .preferredColorScheme(theme == 2 ? .dark : .light)
+        .preferredColorScheme(AppPalette.preferredScheme(theme))
         .onReceive(projectBridge.$request) { request in
             guard request?.operation == .freeCanvas else { return }
             DispatchQueue.main.async { receiveProjectImages() }
         }
-        .onAppear { projectBridge.observeCanvas(store) }
+        .onAppear {
+            projectBridge.observeCanvas(store)
+            recentPaperIDs = PaperRecentHistory.ids(for: .freeCanvas, root: paperLibrary.directory, defaults: paperDefaults)
+        }
+        .onChange(of: paperLibrary.directory) { _, root in
+            recentPaperIDs = PaperRecentHistory.ids(for: .freeCanvas, root: root, defaults: paperDefaults)
+        }
+        .onChange(of: paperLibrary.items) { previous, current in
+            let oldByID = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
+            for item in current where item.color == nil {
+                guard store.document.layers.contains(where: { $0.paperLibraryID == item.id }),
+                      let old = oldByID[item.id], old.contentRevision != item.contentRevision else { continue }
+                let url = paperLibrary.url(for: item)
+                Task {
+                    let loaded = await Task.detached(priority: .userInitiated) {
+                        CanvasImageLoader.load(url)
+                    }.value
+                    guard let loaded, paperLibrary.items.contains(where: {
+                        $0.id == item.id && $0.contentRevision == item.contentRevision
+                    }) else { return }
+                    store.refreshPaperLibraryImage(id: item.id, name: item.displayName,
+                                                   image: loaded.image, preview: loaded.preview)
+                }
+            }
+        }
         .onChange(of: store.isLoading) { _, loading in
             if !loading { receiveProjectImages() }
         }
@@ -97,13 +153,15 @@ struct FreeCanvasView: View {
         } message: { Text(store.message ?? "") }
         .alert("导出成功", isPresented: Binding(get: { exportedFile != nil }, set: { if !$0 { exportedFile = nil } })) {
             Button("保留画布", role: .cancel) { exportedFile = nil }
-            Button("清空画布", role: .destructive) { clearCanvas(); exportedFile = nil }
+            if !projectBridge.status(for: .freeCanvas).hasUnexportedChanges {
+                Button("清空画布", role: .destructive) { clearCanvas(); exportedFile = nil }
+            }
         } message: { Text("图片已保存：\(exportedFile ?? "")") }
         .alert("当前没有背景", isPresented: $showingMissingBackgroundAlert) {
             Button("返回添加背景", role: .cancel) {}
             Button("继续导出", role: .destructive) { performExport() }
         } message: {
-            Text("当前画布只有照片，没有纯色背景或底图。仍要导出吗？")
+            Text("当前画布只有照片，没有纯色背景或纸张。仍要导出吗？")
         }
     }
 
@@ -118,36 +176,53 @@ struct FreeCanvasView: View {
             EditorSidebarHeader {
                 Button { store.importImages() } label: {
                     Label("添加照片", systemImage: "photo.badge.plus").frame(maxWidth: .infinity)
-                }.buttonStyle(.borderedProminent).disabled(store.isLoading || store.isExporting)
+                }.buttonStyle(.appPrimary).disabled(store.isLoading || store.isExporting)
             }
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    canvasControls
+            EditorInspector {
+                canvasControls
+                Divider()
+                layoutControls
+                Divider()
+                layersControls
+            } papers: { visible in
+                VStack(spacing: 0) {
+                    EditorPaperOptions(selection: paperSelection, identifierPrefix: "canvas") { color, source in
+                        guard visible, isActive, !store.isLoading, !store.isExporting, cropSession == nil else { return }
+                        finishGapAdjustment()
+                        if let color {
+                            store.setBackground(CanvasColor(color), fromColorPicker: source == .colorPicker)
+                        } else {
+                            store.clearBackground()
+                        }
+                    }
+                    .disabled(!isActive || store.isLoading || store.isExporting || cropSession != nil)
                     Divider()
-                    paperLibraryControls
-                    Divider()
-                    layoutControls
-                    Divider()
-                    layersControls
+                    PaperLibrarySidebar(library: paperLibrary, context: .freeCanvas,
+                                        isActive: isActive, isVisible: visible,
+                                        isApplying: store.isLoading || store.isExporting,
+                                        recentIDs: recentPaperIDs, appliedID: currentPaper?.paperLibraryID,
+                                        onUse: { usePaper($0) }, onAddLayer: { usePaper($0, addingLayer: true) },
+                                        onImageReplaced: { item, image, preview in
+                                            store.refreshPaperLibraryImage(id: item.id, name: item.displayName,
+                                                                           image: image, preview: preview)
+                                        }, preferences: paperDefaults)
                 }
-                .padding(16)
-                .projectOverlayScrollbars()
             }
             Divider()
             exportControls
         }
     }
 
-    private var paperLibraryControls: some View {
-        PaperLibrarySidebar(library: paperLibrary, isActive: isActive,
-                            isApplying: store.isLoading || store.isExporting,
-                            onUse: { usePaper($0) },
-                            onAddLayer: { usePaper($0, addingLayer: true) },
-                            onImageReplaced: { item, image, preview in
-                                store.refreshPaperLibraryImage(id: item.id, name: item.displayName,
-                                                               image: image, preview: preview)
-                            })
+    private var currentPaper: CanvasLayer? {
+        if let layer = store.selectedLayer, layer.kind == .paper { return layer }
+        return store.document.layers.first { $0.kind == .paper }
+    }
+
+    private var paperSelection: EditorPaperOptions.Selection {
+        if let paper = currentPaper { return .library(paper.name) }
+        guard store.document.hasChosenBase else { return .unset }
+        let base = store.document.background
+        return base.alpha == 0 ? .none : .solid(base.nsColor)
     }
 
     private var workspaceToolbar: some View {
@@ -157,33 +232,36 @@ struct FreeCanvasView: View {
             Button { store.redo() } label: { Image(systemName: "arrow.uturn.forward") }
                 .disabled(store.redoCount == 0).help("重做（⇧⌘Z）").accessibilityLabel("重做")
             Divider().frame(height: 18)
-            Text("\(store.photoCount) 张照片 · \(store.document.layers.count - store.photoCount) 张纸")
-                .font(.callout).foregroundStyle(.secondary)
-            Spacer()
+            ViewThatFits(in: .horizontal) {
+                Text("\(store.photoCount) 张照片 · \(store.paperCount) 张纸张")
+                Text("\(store.photoCount) 张照片")
+            }
+            .font(.callout).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
             Button { store.fitRequest += 1 } label: { Label("适合窗口", systemImage: "viewfinder") }
-                .help("将画布放回窗口中心（Q）")
+                .fixedSize().help("将画布放回窗口中心")
             Text("\(Int(store.displayedZoom * 100))%").font(.callout.monospacedDigit()).frame(width: 48)
         }
     }
 
     private var canvasControls: some View {
         EditorSection("画布") {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Picker("比例", selection: canvasRatioBinding) {
-                        ForEach(CanvasAspectRatio.allCases) { preset in Text(preset.rawValue).tag(preset) }
+            HStack(spacing: 8) {
+                Picker("画布比例", selection: canvasRatioBinding) {
+                    if CanvasAspectRatio.matching(store.document.size) == .custom {
+                        Text(String(format: "原作品比例 %.2f:1", store.document.aspectRatio))
+                            .tag(CanvasAspectRatio.custom).disabled(true)
                     }
-                    Button { store.swapCanvasOrientation() } label: {
-                        Label("横竖切换", systemImage: "arrow.left.arrow.right").labelStyle(.iconOnly)
+                    ForEach(CanvasAspectRatio.allCases.filter { $0 != .custom }) { preset in
+                        Text(preset.rawValue).tag(preset)
                     }
-                    .disabled(store.document.size.width == store.document.size.height)
-                    .help("横竖切换：互换画布宽高，例如 3:2 与 2:3")
-                    .accessibilityLabel("互换画布宽高")
                 }
-                HStack {
-                    CanvasNumberField(title: "宽", value: canvasDimension(width: true))
-                    CanvasNumberField(title: "高", value: canvasDimension(width: false))
+                Button { store.swapCanvasOrientation() } label: {
+                    Label("横竖切换", systemImage: "arrow.left.arrow.right").labelStyle(.iconOnly)
                 }
+                .disabled(store.document.size.width == store.document.size.height)
+                .help("横竖切换：互换画布宽高，例如 3:2 与 2:3")
+                .accessibilityLabel("互换画布宽高")
             }
         }
     }
@@ -201,7 +279,7 @@ struct FreeCanvasView: View {
                     CanvasNumberField(title: "间距", value: arrangementGapBinding)
                 }
                 .disabled(store.isLoading || store.isExporting)
-                Slider(value: arrangementGapBinding, in: 0...max(1, store.maximumArrangementGap)) { editing in
+                AppSlider(value: arrangementGapBinding, in: 0...max(1, store.maximumArrangementGap)) { editing in
                     isAdjustingGap = editing
                     if !editing { finishGapAdjustment() }
                 }
@@ -235,14 +313,11 @@ struct FreeCanvasView: View {
     }
 
     private var exportControls: some View {
-        EditorActionBar(isExporting: store.isExporting, disabled: store.document.layers.isEmpty || store.isLoading,
-                        clear: clearCanvas, export: exportCanvas, settings: { showingExportSettings = true })
-            .popover(isPresented: $showingExportSettings) { ExportSettingsView(outputSize: outputDimensions) }
-    }
-
-    private var outputDimensions: String {
-        guard let width = AppPreferences.exportWidth(exportWidth), let size = try? CanvasRenderer.outputSize(for: CanvasRenderSnapshot(store.document), width: width) else { return "检查导出尺寸" }
-        return "\(Int(size.width)) × \(Int(size.height))"
+        FreeCanvasExportControls(isExporting: store.isExporting,
+                                 disabled: !store.document.showsCanvas || store.isLoading,
+                                 exportDisabled: !store.document.hasContent,
+                                 isActive: isActive, logicalSize: store.document.size,
+                                 clear: clearCanvas, export: exportCanvas)
     }
 
     private var arrangedPhotoCount: Int {
@@ -256,8 +331,8 @@ struct FreeCanvasView: View {
         return Button { arrange(horizontal: horizontal) } label: {
             Label(title, systemImage: icon).frame(maxWidth: .infinity)
         }
-        .buttonStyle(.bordered)
-        .tint(selected ? Color.accentColor : nil)
+        .buttonStyle(.appSecondary)
+        .tint(selected ? AppPalette.accent : nil)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -291,12 +366,17 @@ struct FreeCanvasView: View {
 
     private func usePaper(_ item: PaperLibraryItem, addingLayer: Bool = false) {
         finishGapAdjustment()
+        let root = paperLibrary.directory
+        func recordUse() {
+            recentPaperIDs = PaperRecentHistory.record(item.id, for: .freeCanvas, root: root, defaults: paperDefaults)
+        }
         if let color = item.color {
-            store.usePaperColor(CanvasColor(color.nsColor), name: item.displayName,
-                                libraryID: item.id, addingLayer: addingLayer)
+            if store.usePaperColor(CanvasColor(color.nsColor), name: item.displayName,
+                                   libraryID: item.id, addingLayer: addingLayer) { recordUse() }
         } else {
             store.usePaperImage(at: paperLibrary.url(for: item), name: item.displayName,
-                                libraryID: item.id, addingLayer: addingLayer)
+                                libraryID: item.id, addingLayer: addingLayer,
+                                placement: paperPlacement, onSuccess: recordUse)
         }
     }
     private var paperColorBinding: Binding<Color> {
@@ -311,13 +391,6 @@ struct FreeCanvasView: View {
             store.resizeCanvas(CGSize(width: store.document.size.width, height: store.document.size.width / value))
         })
     }
-    private func canvasDimension(width: Bool) -> Binding<CGFloat> {
-        Binding(get: { width ? store.document.size.width : store.document.size.height }, set: { value in
-            guard value.isFinite, value >= 200 else { return }
-            store.resizeCanvas(CGSize(width: width ? value : store.document.size.width,
-                                      height: width ? store.document.size.height : value))
-        })
-    }
     private func arrange(horizontal: Bool) {
         finishGapAdjustment()
         store.arrange(horizontal: horizontal, margin: layoutMargin, gap: layoutGap)
@@ -325,59 +398,69 @@ struct FreeCanvasView: View {
     private func startCrop(_ layer: CanvasLayer) {
         guard !layer.locked, !store.isLoading, !store.isExporting, let item = layer.photo else { return }
         store.selectedID = layer.id
-        cropSession = CanvasCropSession(id: layer.id, item: item)
+        store.isLoading = true
+        Task {
+            defer { store.isLoading = false }
+            do {
+                let original = try await item.forEditing()
+                guard store.document.layers.contains(where: { $0.id == layer.id && $0.photo?.id == original.id }) else { return }
+                cropSession = CanvasCropSession(id: layer.id, item: original)
+            } catch { store.message = error.localizedDescription }
+        }
     }
     private func chooseReplacement(_ layer: CanvasLayer) {
         guard !layer.locked, !store.isLoading, !store.isExporting else { return }
-        let panel = NSOpenPanel()
+        let panel = AppFilePanels.open(title: layer.kind == .paper ? "替换纸张" : "替换照片", prompt: "替换")
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.message = "选择替换此照片的图片"
+        panel.message = layer.kind == .paper ? "选择替换此纸张的图片" : "选择替换此照片的图片"
         panel.directoryURL = layer.photo?.url.deletingLastPathComponent()
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        store.replacePhoto(with: url, layerID: layer.id)
+        if layer.kind == .paper { store.replacePaperImage(with: url, layerID: layer.id) }
+        else { store.replacePhoto(with: url, layerID: layer.id) }
     }
     private func exportCanvas() {
-        let snapshot = CanvasRenderSnapshot(store.document)
         if store.shouldWarnMissingBackground {
             showingMissingBackgroundAlert = true
             return
         }
-        performExport(snapshot: snapshot)
+        performExport()
     }
 
-    private func performExport(snapshot suppliedSnapshot: CanvasRenderSnapshot? = nil) {
+    private func performExport() {
         guard !store.isLoading, !store.isExporting else { return }
-        let snapshot = suppliedSnapshot ?? CanvasRenderSnapshot(store.document)
-        let signature = ProjectCompositionSignature.canvas(snapshot)
-        guard let width = AppPreferences.exportWidth(exportWidth) else {
-            store.message = "导出宽度需为 1 到 16384 的整数。"
-            return
-        }
-        do { _ = try CanvasRenderer.outputSize(for: snapshot, width: width) }
+        let configuration = ExportDraft.load(.freeCanvas)
+        guard let pixels = configuration.pixelValue else { return }
+        let edge = configuration.edge
+        do { _ = try ExportSizing.outputSize(for: store.document.size, pixels: pixels, edge: edge) }
         catch { store.message = error.localizedDescription; return }
+        var render = CanvasRenderSnapshot(store.document)
+        let paperIDs = Set(store.document.layers.compactMap(\.paperLibraryID))
+        render.protectedInputs += paperLibrary.items.filter { paperIDs.contains($0.id) }.map { paperLibrary.url(for: $0) }
+        let snapshot = render
+        let signature = ProjectCompositionSignature.canvas(snapshot)
         let projectContext = projectLibrary.captureExport(operation: .freeCanvas, sourceURLs: snapshot.sourceURLs)
-        let panel = NSSavePanel()
-        let png = exportPNG
+        let png = configuration.png
+        let panel = AppFilePanels.save(title: "导出自由画布",
+                                       fileName: png ? "AoiStitcher-自由画布.png" : "AoiStitcher-自由画布.jpg")
         panel.allowedContentTypes = [png ? .png : .jpeg]
-        panel.nameFieldStringValue = png ? "AoiStitcher_Canvas.png" : "AoiStitcher_Canvas.jpg"
-        if !lastExportDir.isEmpty { panel.directoryURL = URL(fileURLWithPath: lastExportDir) }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        lastExportDir = url.deletingLastPathComponent().path
-        store.isExporting = true
+        panel.directoryURL = AppPreferences.exportFolder()
         projectBridge.beginExport()
+        guard panel.runModal() == .OK, let url = panel.url else { projectBridge.endExport(); return }
+        store.isExporting = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try CanvasRenderer.export(snapshot, width: width, png: png, to: url) }
+            let result = Result { try CanvasRenderer.export(snapshot, pixels: pixels, edge: edge, png: png, to: url) }
             DispatchQueue.main.async {
                 store.isExporting = false
                 projectBridge.endExport()
                 switch result {
                 case .success:
+                    lastExportDir = url.deletingLastPathComponent().path
                     projectBridge.didExport(operation: .freeCanvas, signature: signature)
                     if let projectContext { projectLibrary.recordExport(projectContext, outputURL: url) }
                     exportedFile = url.lastPathComponent
-                case .failure(let error): store.message = "导出失败：\(error.localizedDescription)"
+                case .failure(let error): store.message = AppUserFacingError.message(for: error, action: "导出")
                 }
             }
         }
@@ -404,7 +487,7 @@ private struct CanvasNumberField: View {
         HStack(spacing: 6) {
             Text(title).font(.callout)
             TextField(title, value: $value.asDouble, format: .number.precision(.fractionLength(0...1)))
-                .textFieldStyle(.roundedBorder).frame(maxWidth: .infinity)
+                .textFieldStyle(.appRoundedBorder).frame(maxWidth: .infinity)
         }
     }
 }

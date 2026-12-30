@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 /// Browsing tiers limit the long edge. Detail explicitly targets a 1080-pixel
 /// short edge, preserving the original's aspect ratio and never upscaling.
 nonisolated enum ProjectThumbnailResolution: Int, CaseIterable, Sendable {
-    case browsing192, browsing384, browsing512, detail1080
+    case browsing192, browsing384, browsing512, browsing768, browsing1024, detail1080
 
     static func browsing(maximumPixelSize: Int) -> Self {
         if maximumPixelSize <= 192 { return .browsing192 }
@@ -20,7 +20,9 @@ nonisolated enum ProjectThumbnailResolution: Int, CaseIterable, Sendable {
     /// every small grid cell.
     static func display(pixelSize: Int) -> Self {
         let target = ceil(Double(max(0, pixelSize)) * 1.25)
-        guard target <= 512 else { return .detail1080 }
+        if target > 1024 { return .detail1080 }
+        if target > 768 { return .browsing1024 }
+        if target > 512 { return .browsing768 }
         return browsing(maximumPixelSize: Int(target))
     }
 
@@ -29,6 +31,8 @@ nonisolated enum ProjectThumbnailResolution: Int, CaseIterable, Sendable {
         case .browsing192: return "192"
         case .browsing384: return "384"
         case .browsing512: return "512"
+        case .browsing768: return "768"
+        case .browsing1024: return "1024"
         case .detail1080: return "1080short"
         }
     }
@@ -38,6 +42,8 @@ nonisolated enum ProjectThumbnailResolution: Int, CaseIterable, Sendable {
         case .browsing192: return 192
         case .browsing384: return 384
         case .browsing512: return 512
+        case .browsing768: return 768
+        case .browsing1024: return 1024
         case .detail1080:
             let shortEdge = max(1, min(width, height))
             let longEdge = max(width, height)
@@ -51,6 +57,18 @@ nonisolated enum ProjectThumbnailResolution: Int, CaseIterable, Sendable {
 /// All filesystem work and ImageIO decoding runs on the thumbnail operation queue.
 nonisolated enum ProjectThumbnailDiskCache {
     static let maximumPixelSize = 192
+
+    /// Only files written by load() are candidates for cleanup.
+    static func assetID(forPreview name: String) -> UUID? {
+        guard name.hasSuffix(".png"), name.count > 70,
+              let id = UUID(uuidString: String(name.prefix(36))) else { return nil }
+        let parts = name.dropFirst(36).dropLast(4).split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].isEmpty, parts[1].count == 32,
+              parts[1].allSatisfy({ $0.isHexDigit }),
+              ProjectThumbnailResolution.allCases.contains(where: { $0.cacheKey == parts[2] }) else { return nil }
+        return id
+    }
+
     static let pixelSizes = [192, 384, 512]
 
     /// A few reusable sizes cover the grid and Retina displays without creating
@@ -68,21 +86,22 @@ nonisolated enum ProjectThumbnailDiskCache {
 
     static func load(sourceURL: URL, cacheDirectory: URL, assetID: UUID, contentRevision: UUID?,
                      maximumPixelSize: Int = ProjectThumbnailDiskCache.maximumPixelSize,
-                     decodeOriginal: ((URL) -> CGImage?)? = nil) -> Result? {
+                     cache: PreviewCache? = nil, decodeOriginal: ((URL) -> CGImage?)? = nil) -> Result? {
         load(sourceURL: sourceURL, cacheDirectory: cacheDirectory, assetID: assetID,
              contentRevision: contentRevision, resolution: .browsing(maximumPixelSize: maximumPixelSize),
-             decodeOriginal: decodeOriginal)
+             cache: cache, decodeOriginal: decodeOriginal)
     }
 
     static func load(sourceURL: URL, cacheDirectory: URL, assetID: UUID, contentRevision: UUID?,
                      resolution: ProjectThumbnailResolution,
-                     decodeOriginal: ((URL) -> CGImage?)? = nil) -> Result? {
+                     cache: PreviewCache? = nil, decodeOriginal: ((URL) -> CGImage?)? = nil) -> Result? {
         // A replacement can finish while an earlier decode is running. Retry
         // that read once, and never save pixels under a different file's key.
         for _ in 0..<2 {
             guard let signature = signature(for: sourceURL, revision: contentRevision) else { return nil }
             let cacheURL = cacheDirectory.appendingPathComponent("\(assetID.uuidString)-\(signature)-\(resolution.cacheKey).png")
-            if let image = readCached(cacheURL, resolution: resolution) {
+            if cache?.canRead(cacheDirectory) != false, let image = readCached(cacheURL, resolution: resolution) {
+                cache?.markUsed(cacheURL)
                 return Result(image: image, source: .disk)
             }
             let decoded: CGImage?
@@ -91,7 +110,7 @@ nonisolated enum ProjectThumbnailDiskCache {
             guard let image = decoded else { return nil }
             guard signature == self.signature(for: sourceURL, revision: contentRevision) else { continue }
             // A full or read-only cache volume must not prevent the preview.
-            write(image, to: cacheURL)
+            if cache?.enabled != false { write(image, to: cacheURL, cache: cache) }
             return Result(image: image, source: .original)
         }
         return nil
@@ -140,13 +159,17 @@ nonisolated enum ProjectThumbnailDiskCache {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    private static func write(_ image: CGImage, to url: URL) {
+    private static func write(_ image: CGImage, to url: URL, cache: PreviewCache?) {
         // Encode into memory first; the atomic file write cannot expose a
         // partially encoded preview to a future project-open request.
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return }
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { return }
+        if let cache {
+            cache.write(data as Data, to: url)
+            return
+        }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try (data as Data).write(to: url, options: .atomic)

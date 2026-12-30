@@ -14,6 +14,38 @@ import SwiftUI
             }
             checks += 1
         }
+        // Keep the same views and geometry across mode switches, as the workspace does.
+        for groupRow in [false, true] {
+            let scroll = NSScrollView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+            let board = RecordingTooltipBoard(frame: .zero)
+            board.isGroupRow = groupRow
+            scroll.documentView = board
+            var photo = ProjectAsset(id: UUID(), fileName: "internal.png", name: "photo.jpg", position: .zero)
+            func configure(_ active: Bool) {
+                board.configure(assets: [photo], selection: [], thumbnailSize: 128, viewZoom: 1,
+                                fitRequest: 0, thumbnails: [:], assetURLs: [:], operations: [], isActive: active)
+            }
+            func flushReport() async {
+                scroll.layoutSubtreeIfNeeded()
+                await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            }
+            configure(true)
+            await flushReport()
+            try check(board.hints == [photo.name], "Active material and group cards show only their filename")
+            configure(true) // Leave a visible-assets report queued during the switch.
+            configure(false)
+            try check(board.hints.isEmpty, "Opening an editor removes native photo tooltips immediately")
+            await flushReport()
+            try check(board.hints.isEmpty, "Pending updates cannot re-register hidden material tooltips")
+            configure(true)
+            await flushReport()
+            try check(board.hints == [photo.name], "The same photo regains its tooltip on return")
+            photo.name = "renamed.jpg"
+            configure(true)
+            await flushReport()
+            try check(board.hints == [photo.name], "A rename replaces the filename without duplicate tooltip regions")
+        }
+
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("aoi-thumbnail-scope-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -220,6 +252,21 @@ import SwiftUI
     }
 }
 
+/// Observe the text actually registered with AppKit, including removal on workspace changes.
+@MainActor private final class RecordingTooltipBoard: ProjectMaterialDocumentView {
+    private(set) var hints: [String] = []
+
+    override func addToolTip(_ rect: NSRect, owner: Any, userData data: UnsafeMutableRawPointer?) -> NSView.ToolTipTag {
+        hints.append(owner as? String ?? "")
+        return super.addToolTip(rect, owner: owner, userData: data)
+    }
+
+    override func removeAllToolTips() {
+        super.removeAllToolTips()
+        hints.removeAll()
+    }
+}
+
 @MainActor private final class ThumbnailScopeRecorder {
     struct Record {
         let scope: Int
@@ -254,7 +301,7 @@ import SwiftUI
         ProjectThumbnailRefresh(library: library, assets: [asset], isActive: isActive) { images, reportVisible in
             let _ = record(images, asset: asset, index: index)
             ProjectMaterialBoard(assets: [asset], selection: .constant([]), thumbnailSize: index == 0 ? firstSize : 128,
-                viewZoom: .constant(1), fitRequest: 0, thumbnails: images, badges: [:],
+                viewZoom: .constant(1), fitRequest: 0, thumbnails: images, isActive: isActive,
                 onMove: { _ in }, onImport: { _, _ in }, onActivate: { _ in },
                 onThumbnailDemand: { demand in
                     recorder.reportedIDs[index] = demand.assetIDs

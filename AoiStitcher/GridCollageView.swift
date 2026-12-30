@@ -18,10 +18,8 @@ struct GridCollageView: View {
     @EnvironmentObject private var projectBridge: ProjectEditorBridge
 
     @AppStorage("colorSchemeStyle") private var theme = AppPreferences.defaultTheme
-    @State private var showingExportSettings = false
     private var isExporting: Bool { store.isExporting }
-    @State private var outputWidth = 3000
-    @State private var outputFormat: GridCollageExportFormat = .jpeg
+    @AppStorage(AppPreferences.lastExportFolderKey) private var lastExportDir = ""
     @State private var resultMessage: String?
     @State private var exportedURL: URL?
     @State private var alertMessage: String?
@@ -29,9 +27,14 @@ struct GridCollageView: View {
     @State private var isPreparingCrop = false
     @AppStorage(AppPreferences.gridPanModeKey) private var panMode: DragPanMode = .rightMouse
     @AppStorage(AppPreferences.gridPanKeyKey) private var panKey: LongStitchPanKey = .space
+    @ObservedObject var paperLibrary: PaperLibraryStore = .shared
+    var paperDefaults: UserDefaults = .standard
+    @State private var recentPaperIDs: [UUID] = []
+    @State private var selectedPaperID: UUID?
+    @State private var selectedPaperRevision: String?
     @State private var dragPreview: GridCollageDragPreview?
     @State private var pendingSlotRemoval: (targetCount: Int, photos: [GridCollagePhotoRemoval])?
-    @State private var selectedToolbarSize = CGSize(width: 250, height: 34)
+    @State private var selectedToolbarSize = CGSize(width: 250, height: 36)
     @State private var acceptsFileDrops = false
     @State private var fileDropGeneration = UUID()
 
@@ -41,13 +44,13 @@ struct GridCollageView: View {
 
     var body: some View {
         HStack(spacing: 0) {
+            workspace
+            Divider()
             sidebar
                 .frame(width: EditorStyle.sidebarWidth)
-                .background(Color(NSColor.windowBackgroundColor))
-            Divider()
-            workspace
+                .background(AppPalette.background)
         }
-        .preferredColorScheme(theme == 2 ? .dark : .light)
+        .preferredColorScheme(AppPalette.preferredScheme(theme))
         .onReceive(projectBridge.$request) { request in
             guard request?.operation == .gridCollage else { return }
             DispatchQueue.main.async { receiveProjectImages() }
@@ -55,7 +58,13 @@ struct GridCollageView: View {
         .onAppear {
             acceptsFileDrops = canInteract
             projectBridge.observeGrid(store)
+            recentPaperIDs = PaperRecentHistory.ids(for: .gridCollage, root: paperLibrary.directory, defaults: paperDefaults)
         }
+        .onChange(of: paperLibrary.directory) { _, root in
+            recentPaperIDs = PaperRecentHistory.ids(for: .gridCollage, root: root, defaults: paperDefaults)
+            reconcileSelectedPaper()
+        }
+        .onChange(of: paperLibrary.items) { _, _ in reconcileSelectedPaper() }
         .onDisappear {
             acceptsFileDrops = false
             fileDropGeneration = UUID()
@@ -65,7 +74,10 @@ struct GridCollageView: View {
             fileDropGeneration = UUID()
         }
         .onChange(of: store.isLoading) { _, loading in
-            if !loading { receiveProjectImages() }
+            if !loading {
+                receiveProjectImages()
+                reconcileSelectedPaper()
+            }
         }
         .onChange(of: isExporting) { _, exporting in
             if !exporting { receiveProjectImages() }
@@ -73,7 +85,6 @@ struct GridCollageView: View {
         .onChange(of: isActive) { _, active in
             if !active {
                 dragPreview = nil
-                showingExportSettings = false
             }
         }
         .onChange(of: store.status) { _, _ in
@@ -124,24 +135,42 @@ struct GridCollageView: View {
                     Label(store.isLoading ? "正在添加…" : "添加照片", systemImage: "photo.badge.plus")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.appPrimary)
                 .disabled(!canInteract)
                 .keyboardShortcut("o", modifiers: .command)
             }
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    templateSelector
+            EditorInspector {
+                templateSelector
+                Divider()
+                styleControls
+            } papers: { visible in
+                VStack(spacing: 0) {
+                    EditorPaperOptions(selection: paperSelection, identifierPrefix: "grid") { color, _ in
+                        guard visible, canInteract else { return }
+                        selectedPaperID = nil
+                        selectedPaperRevision = nil
+                        store.setPlainPaper(color.map { CollageColor($0) })
+                    }
                     Divider()
-                    styleControls
+                    PaperLibrarySidebar(library: paperLibrary, context: .gridCollage,
+                                        isActive: isActive, isVisible: visible,
+                                        isApplying: !canInteract, recentIDs: recentPaperIDs,
+                                        appliedID: store.state.style.paperKind == .library ? selectedPaperID : nil,
+                                        onUse: usePaper, onAddLayer: nil,
+                                        onImageReplaced: { item, _, _ in
+                                            if selectedPaperID == item.id {
+                                                selectedPaperRevision = nil
+                                                reconcileSelectedPaper()
+                                            }
+                                        }, preferences: paperDefaults)
                 }
-                .padding(EditorStyle.padding)
             }
             .disabled(!canInteract)
             Divider()
             EditorActionBar(isExporting: isExporting,
                             disabled: !canInteract || store.photoCount == 0,
                             clearTitle: "清空拼图",
+                            requiresClearConfirmation: projectBridge.status(for: .gridCollage).hasUnexportedChanges,
                             clear: {
                                 guard canInteract else { return }
                                 store.clearAll()
@@ -149,14 +178,15 @@ struct GridCollageView: View {
                                 exportedURL = nil
                             },
                             export: beginExport,
-                            settings: {
-                                guard canInteract else { return }
-                                showingExportSettings = true
-                            })
+                            settingsControl: EditorSettingsPanelButton(
+                                isEnabled: canInteract,
+                                contentRevision: "\(store.state.logicalSize.width):\(store.state.logicalSize.height)",
+                                panelSize: CGSize(width: 340, height: 310),
+                                content: { dismiss in
+                                    ExportSettingsView(workspace: .gridCollage, logicalSize: store.state.logicalSize,
+                                                       onDone: dismiss)
+                                }))
                 .disabled(!canInteract)
-                .popover(isPresented: $showingExportSettings) {
-                    exportSettings
-                }
         }
     }
 
@@ -165,35 +195,65 @@ struct GridCollageView: View {
             HStack {
                 Text("画布样式").font(.callout.weight(.semibold))
                 Spacer()
-                Button("恢复默认") { store.resetStyleToDefaults() }
+                Button("恢复默认样式") { store.resetStyleToDefaults() }
                     .buttonStyle(.borderless)
                     .disabled(!canInteract)
                     .accessibilityLabel("恢复画布样式默认值")
+                    .help("恢复间距、留白和圆角，保留当前纸张。")
             }
             styleSlider("格子间距", value: styleBinding(\.gap), range: 0...48)
             styleSlider("画布留白", value: styleBinding(\.padding), range: 0...80)
             styleSlider("格子圆角", value: styleBinding(\.borderRadius), range: 0...48)
-            ColorPicker("背景颜色", selection: Binding(
-                get: { Color(nsColor: store.state.style.backgroundColor.nsColor) },
-                set: { color in
-                    var style = store.state.style
-                    style.backgroundColor = CollageColor(NSColor(color))
-                    store.setStyle(style)
-                }
-            ), supportsOpacity: false)
-            .disabled(!canInteract)
-            HStack(spacing: 8) {
-                Button { store.importBackgroundImage() } label: {
-                    Label(store.state.style.backgroundImage == nil ? "添加背景图" : "更换背景图", systemImage: "photo")
-                }
-                .disabled(!canInteract)
-                Spacer()
-                if store.state.style.backgroundImage != nil {
-                    Button { store.clearBackgroundImage() } label: { Image(systemName: "trash") }
-                        .buttonStyle(.borderless).disabled(!canInteract)
-                        .help("移除背景图")
-                }
-            }
+        }
+    }
+
+    private var paperSelection: EditorPaperOptions.Selection {
+        switch store.state.style.paperKind {
+        case .none: return .none
+        case .solid: return .solid(store.state.style.backgroundColor.nsColor)
+        case .library: return .library(currentPaperName ?? "已选纸张")
+        }
+    }
+
+    private var currentPaperName: String? {
+        guard store.state.style.paperKind == .library else { return nil }
+        return paperLibrary.items.first { $0.id == selectedPaperID }?.displayName
+            ?? store.state.style.backgroundImageURL?.deletingPathExtension().lastPathComponent
+    }
+
+    private func usePaper(_ item: PaperLibraryItem) {
+        let root = paperLibrary.directory
+        applyPaper(item) {
+            selectedPaperID = item.id
+            selectedPaperRevision = item.contentRevision
+            recentPaperIDs = PaperRecentHistory.record(item.id, for: .gridCollage, root: root, defaults: paperDefaults)
+        }
+    }
+
+    private func applyPaper(_ item: PaperLibraryItem, onSuccess: @escaping () -> Void) {
+        guard let color = item.color else {
+            store.setBackgroundImage(paperLibrary.url(for: item), onSuccess: onSuccess)
+            return
+        }
+        // Older color files can contain transparent pixels. Use the saved color
+        // for both display and export, without rewriting the user's library.
+        guard let image = color.image else {
+            alertMessage = "无法创建纯色纸张，请重试。"
+            return
+        }
+        var style = store.state.style
+        style.setPaper(color: .white, image: image)
+        store.setStyle(style)
+        onSuccess()
+    }
+
+    private func reconcileSelectedPaper() {
+        guard store.state.style.paperKind == .library, let id = selectedPaperID, !store.isLoading,
+              let item = paperLibrary.items.first(where: { $0.id == id }) else { return }
+        let url = item.color == nil ? paperLibrary.url(for: item) : nil
+        guard store.state.style.backgroundImageURL != url || selectedPaperRevision != item.contentRevision else { return }
+        applyPaper(item) {
+            selectedPaperRevision = item.contentRevision
         }
     }
 
@@ -205,7 +265,8 @@ struct GridCollageView: View {
                 Text("\(Int(value.wrappedValue))")
                     .monospacedDigit().foregroundStyle(.secondary)
             }
-            Slider(value: value, in: range, step: 1)
+            AppSlider(value: value, in: range, step: 1)
+                .accessibilityLabel(title)
                 .disabled(!canInteract)
         }
     }
@@ -232,7 +293,7 @@ struct GridCollageView: View {
                         Image(systemName: "minus")
                             .frame(width: 20, height: 20)
                     }
-                    .buttonStyle(.bordered).controlSize(.mini)
+                    .buttonStyle(.appSecondary).controlSize(.mini)
                     .disabled(!canInteract || store.slotCount <= GridCollageTemplates.supportedCounts.lowerBound)
                     .help("减少一个拼图格")
                     .accessibilityLabel("减少一个拼图格")
@@ -240,13 +301,24 @@ struct GridCollageView: View {
                         Image(systemName: "plus")
                             .frame(width: 20, height: 20)
                     }
-                    .buttonStyle(.bordered).controlSize(.mini)
+                    .buttonStyle(.appSecondary).controlSize(.mini)
                     .disabled(!canInteract || store.slotCount >= GridCollageTemplates.supportedCounts.upperBound)
                     .help("增加一个空白拼图格")
                     .accessibilityLabel("增加一个拼图格")
                 }
                 if store.isLoading { ProgressView().controlSize(.small) }
-                Spacer()
+                Spacer(minLength: 0)
+                if store.photoCount > 0 {
+                    let pan = panMode.dragDescription(key: panKey)
+                    ViewThatFits(in: .horizontal) {
+                        Text("\(pan)调整取景 · 左键拖到另一格交换")
+                        Text("\(pan)取景")
+                        Image(systemName: "info.circle")
+                    }
+                    .font(.caption).foregroundStyle(AppPalette.secondaryText)
+                    .help("\(pan)调整取景，左键拖到另一格交换照片，滚轮或捏合缩放。可在「设置 → 操作与快捷键 → 标准拼图」中更改拖动方式。")
+                    Spacer(minLength: 0)
+                }
                 Menu {
                     ForEach(CollageAspectRatio.allCases) { ratio in
                         Button {
@@ -262,7 +334,7 @@ struct GridCollageView: View {
                 } label: {
                     Label(store.state.aspectRatio.rawValue, systemImage: "aspectratio")
                 }
-                .help("切换画布比例")
+                .fixedSize().help("切换画布比例")
                 .disabled(!canInteract)
             }
             Divider()
@@ -276,7 +348,7 @@ struct GridCollageView: View {
 
     private var canvas: some View {
         ZStack {
-            Color(NSColor.controlBackgroundColor)
+            AppPalette.surface
             if store.photoCount == 0 {
                 EditorEmptyState()
                     .overlay(alignment: .bottom) {
@@ -295,6 +367,11 @@ struct GridCollageView: View {
         // selectable placeholder cells before its first photo is added.
         .onDrop(of: canInteract ? [UTType.fileURL.identifier] : [],
                 isTargeted: nil, perform: receiveFileDrop)
+        .overlay {
+            EditorMaterialDestination(operation: .gridCollage, isActive: canInteract, library: projectLibrary) { urls in
+                store.importURLs(urls, projectMode: .append, matchEmptyGrid: true)
+            }
+        }
         .allowsHitTesting(canInteract)
     }
 
@@ -358,39 +435,29 @@ struct GridCollageView: View {
     }
 
     private func selectedImageToolbar(_ slot: CollageSlot) -> some View {
-        HStack(spacing: 7) {
-            Button { beginCrop(slot) } label: { Image(systemName: "crop") }
-                .accessibilityLabel("裁剪 / 水印")
-                .help(isPreparingCrop ? "正在读取完整图片…" : "编辑这张照片的裁剪和水印")
-            Button {
-                store.replacePhoto(for: slot.id)
-            } label: { Image(systemName: "photo.badge.arrow.down") }
-                .accessibilityLabel("替换照片")
-                .help("替换这格的照片")
-            Button { store.resetTransform(for: slot.id) } label: { Image(systemName: "arrow.counterclockwise") }
-                .accessibilityLabel("重置取景")
-                .help("重置图片取景")
-            Button(role: .destructive) {
-                store.removePhoto(slot.id)
-            } label: { Image(systemName: "trash") }
-                .accessibilityLabel("删除照片")
-                .help("删除照片，保留这个拼图格")
-            Rectangle()
-                .fill(Color(NSColor.separatorColor))
-                .frame(width: 1, height: 19)
-                .padding(.horizontal, 2)
-            Picker("填充方式", selection: Binding(
-                get: { slot.fill },
-                set: { store.setFill($0, for: slot.id) }
-            )) {
-                ForEach(CollageImageFill.allCases) { fill in
-                    Text(fill.rawValue).tag(fill)
-                }
+        HStack(spacing: 2) {
+            SelectedImageToolbarButton(symbol: "crop", title: "裁剪与水印",
+                                       hint: isPreparingCrop ? "正在读取完整图片…" : "裁剪图片或添加水印") {
+                beginCrop(slot)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 118)
+            SelectedImageToolbarButton(symbol: "photo.badge.arrow.down", title: "替换照片",
+                                       hint: "切换这一格的图片") { store.replacePhoto(for: slot.id) }
+            SelectedImageToolbarButton(symbol: "arrow.counterclockwise", title: "重置取景",
+                                       hint: "重置图片取景") { store.resetTransform(for: slot.id) }
+            SelectedImageToolbarButton(symbol: "trash", title: "删除照片",
+                                       hint: "删除照片，保留这个拼图格", destructive: true) {
+                store.removePhoto(slot.id)
+            }
+            Rectangle()
+                .fill(AppPalette.border)
+                .frame(width: 1, height: 18)
+                .padding(.horizontal, 4)
+            SelectedImageToolbarMode(first: "完整", second: "铺满",
+                                     selected: slot.fill == .contain ? 0 : 1) {
+                store.setFill($0 == 0 ? .contain : .cover, for: slot.id)
+            }
             .accessibilityLabel("照片填充方式")
+            .help("照片在拼图格内完整显示或铺满")
         }
         .modifier(SelectedImageToolbarChrome())
         .accessibilityElement(children: .contain)
@@ -478,68 +545,39 @@ struct GridCollageView: View {
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(NSColor.windowBackgroundColor))
-    }
-
-    private var exportSettings: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text("导出设置").font(.headline)
-            Picker("图片格式", selection: $outputFormat) {
-                ForEach(GridCollageExportFormat.allCases) { format in
-                    Text(format.title).tag(format)
-                }
-            }
-            .pickerStyle(.segmented)
-            HStack {
-                Text("输出宽度")
-                Spacer()
-                TextField("3000", value: $outputWidth, format: .number)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 76)
-                    .multilineTextAlignment(.trailing)
-                Text("px").foregroundStyle(.secondary)
-            }
-            Slider(value: Binding(
-                get: { Double(outputWidth) },
-                set: { outputWidth = Int($0.rounded()) }
-            ), in: 500...8192, step: 100)
-            Text("保持画布比例；最大尺寸 16384 px。")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(16)
-        .frame(width: 280)
+        .background(AppPalette.background)
     }
 
     private func beginExport() {
         guard canInteract, store.photoCount > 0 else { return }
         let snapshot = store.state
-        let width = outputWidth
-        let format = outputFormat
-        let projectContext = projectLibrary.captureExport(operation: .gridCollage,
-                                                          sourceURLs: snapshot.orderedSlots.compactMap(\.imageURL))
+        let configuration = ExportDraft.load(.gridCollage)
+        guard let pixels = configuration.pixelValue else { return }
+        let edge = configuration.edge
+        let format: GridCollageExportFormat = configuration.png ? .png : .jpeg
         do {
-            _ = try GridCollageRenderer.outputSize(for: snapshot, width: width)
+            _ = try GridCollageRenderer.outputSize(for: snapshot, pixels: pixels, edge: edge)
         } catch {
             alertMessage = error.localizedDescription
             return
         }
-        let panel = NSSavePanel()
-        panel.title = "导出标准拼图"
-        panel.prompt = "导出"
+        let projectContext = projectLibrary.captureExport(operation: .gridCollage,
+                                                          sourceURLs: snapshot.orderedSlots.compactMap(\.imageURL))
+        let panel = AppFilePanels.save(title: "导出标准拼图", fileName: "AoiStitcher-拼图.\(format.fileExtension)")
         panel.allowedContentTypes = [format.type]
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        panel.nameFieldStringValue = "AoiStitcher-拼图.\(format.fileExtension)"
+        panel.directoryURL = AppPreferences.exportFolder()
+        projectBridge.beginExport()
         panel.begin { response in
+            defer { projectBridge.endExport() }
             guard response == .OK, let url = panel.url else { return }
-            export(snapshot: snapshot, width: width, format: format, projectContext: projectContext, to: url)
+            export(snapshot: snapshot, pixels: pixels, edge: edge,
+                   format: format, projectContext: projectContext, to: url)
         }
     }
 
     private func beginCrop(_ slot: CollageSlot) {
         guard canInteract, slot.hasImage else { return }
         let photoID = slot.photoID
-        showingExportSettings = false
         isPreparingCrop = true
         Task { @MainActor in
             defer { isPreparingCrop = false }
@@ -553,7 +591,7 @@ struct GridCollageView: View {
         }
     }
 
-    private func export(snapshot: CollageState, width: Int, format: GridCollageExportFormat,
+    private func export(snapshot: CollageState, pixels: Int, edge: ExportEdge, format: GridCollageExportFormat,
                         projectContext: ProjectExportContext?, to url: URL) {
         guard !isExporting else { return }
         projectBridge.observeGrid(store)
@@ -565,20 +603,22 @@ struct GridCollageView: View {
 
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result<Void, Error> {
-                try GridCollageRenderer.export(state: snapshot, width: width, format: format, to: url)
+                try GridCollageRenderer.export(state: snapshot, pixels: pixels, edge: edge,
+                                               format: format, to: url)
             }
             DispatchQueue.main.async {
                 store.isExporting = false
                 projectBridge.endExport()
                 switch result {
                 case .success:
+                    lastExportDir = url.deletingLastPathComponent().path
                     projectBridge.didExport(operation: .gridCollage, signature: signature)
                     if let projectContext { projectLibrary.recordExport(projectContext, outputURL: url) }
                     exportedURL = url
                     resultMessage = "已导出：\(url.lastPathComponent)"
                 case .failure(let error):
                     resultMessage = nil
-                    alertMessage = error.localizedDescription
+                    alertMessage = AppUserFacingError.message(for: error, action: "导出")
                 }
             }
         }
@@ -618,7 +658,13 @@ private struct GridCollageCanvas: View {
                 in: CGRect(origin: .zero, size: proxy.size)
             )
             ZStack(alignment: .topLeading) {
-                Color(nsColor: state.style.backgroundColor.nsColor)
+                Group {
+                    if state.style.paperKind == .none {
+                        TransparencyCheckerboard()
+                    } else {
+                        Color(nsColor: state.style.backgroundColor.nsColor)
+                    }
+                }
                     .contentShape(Rectangle())
                     .onTapGesture {
                         guard isActive else { return }
@@ -657,7 +703,6 @@ private struct GridCollageCanvas: View {
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
-            .background(Color(nsColor: state.style.backgroundColor.nsColor))
             .clipShape(RoundedRectangle(cornerRadius: 3))
             .coordinateSpace(name: "aoipic-grid-canvas")
         }
@@ -692,11 +737,11 @@ private struct GridCollageSlotView: View {
         ZStack {
             if !slot.hasImage {
                 RoundedRectangle(cornerRadius: radius)
-                    .fill(Color(NSColor.windowBackgroundColor).opacity(0.55))
+                    .fill(AppPalette.background.opacity(0.55))
             }
 
             if slot.hasImage {
-                GridCollagePhoto(slot: slot, viewport: viewport)
+                GridCollagePhoto(slot: slot, viewport: viewport, active: isActive && !isDragged && !isPanning)
                     .opacity(isPanning ? 0 : (isDragged ? 0.22 : 1))
             } else if store.photoCount > 0 {
                 VStack(spacing: 7) {
@@ -710,8 +755,8 @@ private struct GridCollageSlotView: View {
 
             if isDropTarget || isSwapTarget {
                 RoundedRectangle(cornerRadius: radius)
-                    .fill(Color.accentColor.opacity(0.18))
-                    .overlay(RoundedRectangle(cornerRadius: radius).stroke(Color.accentColor, lineWidth: 2))
+                    .fill(AppPalette.accent.opacity(0.18))
+                    .overlay(RoundedRectangle(cornerRadius: radius).stroke(AppPalette.accent, lineWidth: 2))
                     .allowsHitTesting(false)
             }
 
@@ -719,17 +764,17 @@ private struct GridCollageSlotView: View {
                 Label("交换到这里", systemImage: "arrow.left.arrow.right")
                     .font(.callout.weight(.medium))
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(.regularMaterial, in: Capsule())
+                    .background(AppPalette.surface, in: Capsule())
                     .allowsHitTesting(false)
             }
 
             if isSelected {
                 RoundedRectangle(cornerRadius: radius)
-                    .stroke(Color.accentColor, lineWidth: 2)
+                    .stroke(AppPalette.accent, lineWidth: 2)
                     .allowsHitTesting(false)
             } else if isHovered {
                 RoundedRectangle(cornerRadius: radius)
-                    .stroke(Color.accentColor.opacity(0.62), lineWidth: 1.5)
+                    .stroke(AppPalette.accent.opacity(0.62), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
         }
@@ -798,6 +843,7 @@ private struct GridCollageSlotView: View {
 private struct GridCollagePhoto: View {
     let slot: CollageSlot
     let viewport: CGSize
+    let active: Bool
 
     var body: some View {
         ZStack {
@@ -807,10 +853,9 @@ private struct GridCollagePhoto: View {
                     viewport: CGRect(origin: .zero, size: viewport),
                     transform: slot.transform, fill: slot.fill
                 )
-                Image(nsImage: NSImage(cgImage: image, size: .zero))
-                    .resizable()
-                    .frame(width: rect.width, height: rect.height)
-                    .position(x: rect.midX, y: rect.midY)
+                AdaptivePhoto(base: image, url: active ? (slot.editedImageURL ?? slot.imageURL) : nil,
+                              revision: slot.editedImageURL == nil ? slot.sourceRevision : nil,
+                              token: slot.photoID, frame: rect, visible: CGRect(origin: .zero, size: viewport))
             }
         }
         .frame(width: viewport.width, height: viewport.height)
@@ -836,7 +881,7 @@ private struct GridCollageDividerHandle: View {
         ZStack {
             Rectangle().fill(Color.clear)
             Capsule()
-                .fill(isHovered ? Color.accentColor : Color.white.opacity(0.82))
+                .fill(isHovered ? AppPalette.accent : Color.white.opacity(0.82))
                 .frame(width: isHorizontalSplit ? 3 : min(52, max(24, hitWidth * 0.12)),
                        height: isHorizontalSplit ? min(52, max(24, hitHeight * 0.12)) : 3)
                 .shadow(color: .black.opacity(0.24), radius: 2)
@@ -888,10 +933,10 @@ private struct GridCollageTemplateThumbnail: View {
             let layout = GridCollageLayoutEngine.layout(rootNode: rootNode, in: bounds, gap: 2)
             Canvas { context, size in
                 let colors: [Color] = [
-                    Color.accentColor.opacity(0.72),
-                    Color.accentColor.opacity(0.48),
+                    AppPalette.accent.opacity(0.72),
+                    AppPalette.accent.opacity(0.48),
                     Color.secondary.opacity(0.4),
-                    Color.accentColor.opacity(0.3)
+                    AppPalette.accent.opacity(0.3)
                 ]
                 for (index, slotID) in rootNode.slotIDs.enumerated() {
                     guard let rect = layout.slotRects[slotID] else { continue }
@@ -899,7 +944,7 @@ private struct GridCollageTemplateThumbnail: View {
                     context.fill(path, with: .color(colors[index % colors.count]))
                 }
             }
-            .background(Color(NSColor.controlBackgroundColor))
+            .background(AppPalette.surface)
             .clipShape(RoundedRectangle(cornerRadius: 4))
         }
         .accessibilityHidden(true)
@@ -912,11 +957,11 @@ private struct GridCollageTemplateButtonStyle: ButtonStyle {
         configuration.label
             .background {
                 RoundedRectangle(cornerRadius: 7)
-                    .fill(selected ? Color.accentColor.opacity(0.1) : Color.clear)
+                    .fill(selected ? AppPalette.accent.opacity(0.1) : Color.clear)
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 7)
-                    .stroke(selected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                    .stroke(selected ? AppPalette.accent : Color.clear, lineWidth: 1.5)
             }
             .opacity(configuration.isPressed ? 0.72 : 1)
     }

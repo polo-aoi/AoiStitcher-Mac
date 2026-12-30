@@ -227,7 +227,7 @@ private final class CanvasLayerCell: NSTableCellView {
             thumbnail.image = NSImage(size: NSSize(width: 30, height: 30), flipped: false) { rect in
                 layer.color.nsColor.setFill()
                 NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 2, yRadius: 2).fill()
-                NSColor.separatorColor.setStroke()
+                AppPalette.nsBorder.setStroke()
                 NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 2, yRadius: 2).stroke()
                 return true
             }

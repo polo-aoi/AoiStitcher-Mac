@@ -32,7 +32,8 @@ final class ProjectEditorBridge: ObservableObject {
         subscriptions[.freeCanvas] = store.$document
             .combineLatest(store.$isLoading, store.$isExporting)
             .sink { [weak self] document, loading, exporting in
-                self?.update(operation: .freeCanvas, count: document.layers.count,
+                let count = document.hasContent ? max(1, document.layers.count) : 0
+                self?.update(operation: .freeCanvas, count: count,
                     signature: ProjectCompositionSignature.canvas(CanvasRenderSnapshot(document)),
                     isBusy: loading || exporting)
             }
@@ -131,9 +132,7 @@ final class ProjectEditorBridge: ObservableObject {
     static func longStitch(_ images: [StitchItem], settings: LongStitchSettings) -> String {
         var hash = Hasher()
         var outputSettings = settings
-        outputSettings.panMode = .rightMouse; outputSettings.panKey = .space
-        outputSettings.zoomModifier = .option; outputSettings.wheelMode = .zoom
-        outputSettings.zoomSensitivity = 1
+        outputSettings.restoreInteractionDefaults()
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         hash.combine(try? encoder.encode(outputSettings))
         for item in images {

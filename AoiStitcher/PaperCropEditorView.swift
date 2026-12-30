@@ -7,7 +7,7 @@ struct PaperCropEditorView: View {
     let onSaved: (PaperLibraryItem, CGImage, CGImage, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("colorSchemeStyle") private var theme = 1
+    @AppStorage("colorSchemeStyle") private var theme = AppPreferences.defaultTheme
     @State private var store: CropStore?
     @State private var loadingError: String?
     @State private var retryID = UUID()
@@ -45,8 +45,8 @@ struct PaperCropEditorView: View {
             }
         }
         .frame(width: 940, height: 650)
-        .background(Color(NSColor.windowBackgroundColor))
-        .preferredColorScheme(theme == 2 ? .dark : .light)
+        .background(AppPalette.background)
+        .preferredColorScheme(AppPalette.preferredScheme(theme))
         .interactiveDismissDisabled(isSaving)
         .task(id: retryID) { await loadImage() }
     }
@@ -98,7 +98,7 @@ private struct PaperCropWorkspace: View {
                         Text(isSaving ? "正在保存…" : "完成裁剪")
                     }
                 }
-                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                .buttonStyle(.appPrimary).keyboardShortcut(.defaultAction)
                 .disabled(library.isBusy)
             }
             .disabled(isSaving)
@@ -126,7 +126,7 @@ private struct PaperCropWorkspace: View {
             Button("另存为新纸张") { save(asNew: true) }
             Button("继续编辑", role: .cancel) {}
         } message: {
-            Text("保存并替换会永久裁掉框外像素，并同步当前画布中使用此纸张的背景。另存为新纸张会保留原纸张。")
+            Text("保存并替换会永久裁掉框外像素，并同步当前画布中使用此纸张的背景。另存为新纸张会保留原文件。")
         }
     }
 

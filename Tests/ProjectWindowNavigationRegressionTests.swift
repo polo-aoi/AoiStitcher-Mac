@@ -1,7 +1,7 @@
 import AppKit
-import QuartzCore
+import SwiftUI
 
-/// Real native toolbar layout in a window that is never ordered on screen.
+/// Navigation checks use an undisplayed hosting view and temporary preferences.
 /// No screen capture, user project, or interactive window session is involved.
 @MainActor enum ProjectWindowNavigationRegressionTests {
     static func run() throws -> Int {
@@ -15,183 +15,166 @@ import QuartzCore
         }
 
         _ = NSApplication.shared
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1020, height: 740),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { window.close() }
-        window.title = "AoiStitcher"
-        window.titleVisibility = .visible
-        window.toolbarStyle = .automatic
-        let initialMask = window.styleMask
-        let initialBehavior = window.collectionBehavior
-        let originalToolbar = NSToolbar(identifier: "navigation-regression-original")
-        window.toolbar = originalToolbar
-
-        let navigation = ProjectWindowNavigationController()
         var homes = 0
+        var settings = 0
         var chosen: [String] = []
-        func update(_ selection: String?, order: [AppWorkspace] = AppWorkspace.allCases,
-                    homeEnabled: Bool = true, navigationEnabled: Bool = true,
-                    selectedCount: Int = 0) {
-            navigation.update(selectedWorkspace: selection, workspaces: order,
-                              homeEnabled: homeEnabled, navigationEnabled: navigationEnabled,
-                              materialSelectionCount: selectedCount,
-                              onHome: { homes += 1 }, onSelectWorkspace: { chosen.append($0) })
-        }
-        func settle() {
-            for _ in 0..<3 {
-                window.contentView?.superview?.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-            }
+        var navigation = ProjectWindowNavigation(
+            selectedWorkspace: "library", workspaces: AppWorkspace.allCases,
+            homeEnabled: true, onHome: { homes += 1 },
+            onSelectWorkspace: { chosen.append($0) }, onSettings: { settings += 1 })
+
+        // Exercise SwiftUI's actual toolbar, including the flexible space on Home.
+        func inspect(_ navigation: ProjectWindowNavigation, width: CGFloat, dark: Bool) throws {
+            let host = NSHostingController(rootView: Color.clear.projectNavigation(navigation))
+            let window = NSWindow(contentViewController: host)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "AoiStitcher"
+            window.toolbarStyle = .unifiedCompact
+            window.titleVisibility = .hidden
+            window.styleMask.insert(.fullSizeContentView)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.setFrame(CGRect(x: 0, y: 0, width: width, height: 740), display: true)
             window.contentView?.superview?.layoutSubtreeIfNeeded()
-        }
 
-        update("library")
-        navigation.attach(to: window)
-        try check(window.toolbar === navigation.toolbar && window.titleVisibility == .hidden,
-                  "The main window uses the native navigation toolbar with its app title hidden")
-        try check(window.title == "AoiStitcher" && window.styleMask == initialMask &&
-                  window.collectionBehavior == initialBehavior,
-                  "Navigation preserves window identity, standard controls and full-screen behavior")
-        try check(navigation.toolbar.centeredItemIdentifiers == [ProjectWindowNavigationController.workspaceIdentifier],
-                  "The workspace group is the toolbar's centered native item")
-
-        for width: CGFloat in [1020, 1280, 1920] {
-            window.setContentSize(CGSize(width: width, height: 740))
-            settle()
-            let group = navigation.workspaceControl
-            let groupRect = group.convert(group.bounds, to: nil)
-            let homeRect = navigation.homeButton.convert(navigation.homeButton.bounds, to: nil)
-            try check(group.window === window && groupRect.width > 400 &&
-                      abs(groupRect.midX - window.frame.width / 2) <= 0.5,
-                      "At \(Int(width)) pt the four workspaces are centered against the entire window: \(groupRect)")
-            guard let zoom = window.standardWindowButton(.zoomButton) else {
-                throw NSError(domain: "ProjectWindowNavigationRegressionTests", code: 2,
-                              userInfo: [NSLocalizedDescriptionKey: "Missing native window controls"])
+            let height = window.frame.height - window.contentLayoutRect.maxY
+            try check(!window.isVisible && window.isMovable && window.title == "AoiStitcher",
+                      "The hidden test window retains its title and native dragging")
+            try check(window.toolbar?.isVisible == true && height > 0 && height <= 52,
+                      "The toolbar and title share one compact row")
+            let controls = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton]
+                .compactMap { window.standardWindowButton($0) }
+            try check(controls.count == 3 && controls.allSatisfy { !$0.isHiddenOrHasHiddenAncestor },
+                      "The real close, minimize and zoom buttons remain available")
+            let lights = controls.map { $0.convert($0.bounds, to: nil) }.reduce(CGRect.null) { $0.union($1) }
+            let items = (window.toolbar?.items ?? []).compactMap(\.view)
+                .filter { !$0.isHiddenOrHasHiddenAncestor }
+                .map { $0.convert($0.bounds, to: nil) }.sorted { $0.minX < $1.minX }
+            try check(items.count == (navigation.selectedWorkspace == nil ? 2 : 3),
+                      "Home and settings always appear, and only active sessions show workspaces")
+            let home = items[0], settings = items[items.count - 1]
+            try check(home.minX > lights.maxX && home.maxX < 180 && settings.minX > width - 100 &&
+                      settings.maxX <= width, "Home clears the window buttons and settings stays at the far right")
+            try check(items.allSatisfy { abs($0.midY - lights.midY) <= 2 &&
+                $0.minY >= window.contentLayoutRect.maxY && $0.maxY <= window.frame.height },
+                "All navigation controls align with the window buttons and clear the editor")
+            if navigation.selectedWorkspace != nil {
+                let picker = items[1]
+                try check(abs(picker.midX - width / 2) <= 1 && picker.width >= CGFloat(navigation.segments.count) * 116,
+                          "At \(Int(width)) pt the labeled workspaces are centered against the whole window")
+                try check(home.maxX + 20 < picker.minX && picker.maxX + 20 < settings.minX,
+                          "There is room to drag the window on both sides of the picker")
             }
-            let zoomRect = zoom.convert(zoom.bounds, to: nil)
-            try check(homeRect.minX >= zoomRect.maxX + 4 && homeRect.maxX < groupRect.minX,
-                      "At \(Int(width)) pt Home follows the traffic lights without overlapping navigation")
-            try check(abs(homeRect.midY - zoomRect.midY) <= 1 && abs(groupRect.midY - homeRect.midY) <= 1,
-                      "At \(Int(width)) pt traffic lights, Home and workspaces share one row")
-            try check(!window.isVisible, "Layout checks never display the test window")
         }
+        for width: CGFloat in [1020, 1280, 1920] {
+            try inspect(navigation, width: width, dark: width == 1020)
+        }
+        var home = navigation
+        home.selectedWorkspace = nil
+        try inspect(home, width: 1020, dark: false)
+        try inspect(home, width: 1280, dark: true)
 
-        navigation.homeButton.performClick(nil)
-        try check(homes == 1, "Home invokes the supplied project-home action")
-        let control = navigation.workspaceControl
-        for (index, id) in (["library"] + AppWorkspace.allCases.map(\.rawValue)).enumerated() {
-            control.selectedSegment = index
-            _ = control.sendAction(control.action, to: control.target)
-            try check(chosen.last == id, "Native workspace selection routes \(id)")
+        navigation.requestHome()
+        navigation.onSettings()
+        try check(homes == 1 && settings == 1, "Home and settings route to the supplied actions")
+        for id in ["library"] + AppWorkspace.allCases.map(\.rawValue) {
+            navigation.workspaceBinding.wrappedValue = id
+            try check(chosen.last == id, "Workspace button binding routes \(id)")
+            try check(navigation.workspaceBinding.wrappedValue == "library",
+                      "A navigation request does not visually select an editor before its owner accepts")
         }
 
         let reordered: [AppWorkspace] = [.longStitch, .gridCollage, .freeCanvas]
-        update("freeCanvas", order: reordered)
-        settle()
-        try check(control.selectedSegment == 3 && control.label(forSegment: 1) == "长图拼接",
-                  "Saved workspace order updates labels and selection together")
-        control.selectedSegment = 1
-        _ = control.sendAction(control.action, to: control.target)
-        try check(chosen.last == "longStitch", "Reordered controls route by workspace identity")
+        navigation.workspaces = reordered
+        navigation.selectedWorkspace = "freeCanvas"
+        try check(navigation.segments.map(\.value) == ["library", "longStitch", "gridCollage", "freeCanvas"] &&
+                  navigation.segments[1].title == "长图拼接" && navigation.workspaceBinding.wrappedValue == "freeCanvas",
+                  "Saved workspace order changes presentation without changing selection identity")
+        navigation.workspaceBinding.wrappedValue = navigation.segments[1].value
+        try check(chosen.last == "longStitch" && navigation.selectedWorkspace == "freeCanvas",
+                  "Reordered controls route by identity and keep selection controlled by the owner")
 
         let previousChoices = chosen.count
-        update("library", homeEnabled: false, navigationEnabled: false)
-        navigation.homeButton.performClick(nil)
-        control.selectedSegment = 2
-        _ = control.sendAction(control.action, to: control.target)
+        navigation.homeEnabled = false
+        navigation.navigationEnabled = false
+        navigation.requestHome()
+        navigation.workspaceBinding.wrappedValue = "gridCollage"
         try check(homes == 1 && chosen.count == previousChoices,
-                  "Busy or modal states disable both native navigation callbacks")
+                  "Busy or modal states block home and workspace callbacks")
+        navigation.onSettings()
+        try check(settings == 2, "Settings remains available as in the existing navigation behavior")
 
-        let toolbarIdentity = ObjectIdentifier(navigation.toolbar)
-        update(nil)
-        settle()
-        try check(navigation.toolbar.items.allSatisfy {
-            $0.itemIdentifier != ProjectWindowNavigationController.workspaceIdentifier
-        } && navigation.homeButton.window === window,
-                  "The project homepage keeps Home and removes workspace navigation")
-        update("gridCollage")
-        settle()
-        try check(ObjectIdentifier(navigation.toolbar) == toolbarIdentity &&
-                  navigation.toolbar.items.filter {
-                    $0.itemIdentifier == ProjectWindowNavigationController.workspaceIdentifier
-                  }.count == 1 && control.selectedSegment == 1,
-                  "Opening a project reuses the toolbar and inserts exactly one workspace group")
-        let restoredRect = control.convert(control.bounds, to: nil)
-        try check(abs(restoredRect.midX - window.frame.width / 2) <= 0.5,
-                  "Navigation stays centered after returning from the homepage")
+        navigation.homeEnabled = true
+        navigation.navigationEnabled = true
+        navigation.selectedWorkspace = nil
+        navigation.workspaceBinding.wrappedValue = "gridCollage"
+        try check(chosen.count == previousChoices,
+                  "The homepage hides and rejects workspace selection until a session opens")
+        navigation.selectedWorkspace = "gridCollage"
+        navigation.showsProjectMaterials = false
+        try check(navigation.segments.map(\.value) == reordered.map(\.rawValue),
+                  "Direct editors can omit the project-material destination")
+        navigation.requestWorkspace("library")
+        navigation.requestWorkspace("compression")
+        navigation.requestWorkspace("unknown")
+        try check(chosen.count == previousChoices,
+                  "Hidden, retired and unknown destinations cannot trigger navigation")
 
-        update("library", order: reordered, selectedCount: 3)
-        settle()
-        try check(control.selectedSegment == 0,
-                  "The toolbar keeps the current workspace selected when photos are selected")
-        try check(control.toolTip(forSegment: 1) == "将选中的 3 张照片带入长图拼接",
-                  "Destination hints track photo count and customized workspace order")
-        func outlines() -> [CAShapeLayer] {
-            control.layer?.sublayers?.compactMap { $0 as? CAShapeLayer } ?? []
-        }
-        try check(outlines().isEmpty,
-                  "Selected photos do not add custom destination outlines to the native toolbar")
-        update("library", order: reordered, selectedCount: 5)
-        try check(control.toolTip(forSegment: 1) == "将选中的 5 张照片带入长图拼接" && outlines().isEmpty,
-                  "Changing the selection updates the hint without adding toolbar decoration")
-        control.selectedSegment = 2
-        _ = control.sendAction(control.action, to: control.target)
-        try check(chosen.last == "gridCollage" && control.selectedSegment == 0,
-                  "A destination click requests import without falsely selecting the editor before confirmation")
-        update("freeCanvas", selectedCount: 5)
-        try check(control.selectedSegment == 2 && outlines().isEmpty,
-                  "Entering an editor uses only the native selected-workspace treatment")
-        update("library", selectedCount: 0)
-        try check(outlines().isEmpty && control.toolTip(forSegment: 1) == "标准拼图",
-                  "Clearing selection restores ordinary workspace navigation hints")
+        navigation.showsProjectMaterials = true
+        navigation.selectedWorkspace = "library"
+        navigation.materialSelectionCount = 3
+        try check(navigation.selectionHint.contains("3 张") && navigation.selectionHint.contains("定位") &&
+                  !navigation.selectionHint.contains("拖入画布"),
+                  "Workspace navigation describes revealing the selection without importing it")
+
+        let ungrouped = ProjectMaterialGuidance(hasPhotos: true, hasMaterials: true, selectedCount: 2,
+                                                inGroup: false, canCreate: true)
+        let subset = ProjectMaterialGuidance(hasPhotos: true, hasMaterials: false, selectedCount: 2,
+                                            inGroup: true, canCreate: true)
+        let entire = ProjectMaterialGuidance(hasPhotos: true, hasMaterials: true, selectedCount: 2,
+                                            inGroup: true, canCreate: false)
+        try check(ungrouped == .materials(2) && ungrouped.offersQuickGroup,
+                  "A material selection offers grouping before dragging")
+        try check(subset == .groupMembers(2) && subset.offersQuickGroup,
+                  "A subset can split even when there are no loose materials")
+        try check(entire == .wholeGroup(2) && !entire.offersQuickGroup,
+                  "A newly created or fully selected group never suggests Return")
+        try check(ProjectMaterialGuidance(hasPhotos: false, hasMaterials: false, selectedCount: 0,
+                                          inGroup: false, canCreate: false) == .empty &&
+                  ProjectMaterialGuidance(hasPhotos: true, hasMaterials: true, selectedCount: 0,
+                                          inGroup: false, canCreate: false) == .ready &&
+                  ProjectMaterialGuidance(hasPhotos: true, hasMaterials: false, selectedCount: 0,
+                                          inGroup: true, canCreate: false) == .allGrouped,
+                  "Idle guidance distinguishes an empty project, available materials and completed groups")
+        try check(!ProjectMaterialGuidance(hasPhotos: true, hasMaterials: true, selectedCount: 2,
+                                           inGroup: false, canCreate: false).offersQuickGroup,
+                  "Invalid material selections do not advertise an unavailable action")
 
         let materialNavigation = ProjectMaterialNavigation()
-        for workspace in AppWorkspace.allCases {
-            try check(materialNavigation.selectWorkspace(workspace.rawValue, from: "library") == workspace.rawValue
-                      && materialNavigation.request == nil,
-                      "Without photos, \(workspace.title) opens as ordinary navigation")
-        }
-        materialNavigation.selectionCount = 3
-        for workspace in AppWorkspace.allCases {
-            try check(materialNavigation.selectWorkspace(workspace.rawValue, from: "library") == "library",
-                      "With selected photos, \(workspace.title) waits for the import flow")
-            guard let request = materialNavigation.request else {
-                throw NSError(domain: "ProjectWindowNavigationRegressionTests", code: 3,
-                              userInfo: [NSLocalizedDescriptionKey: "Missing material navigation request"])
+        let group = UUID()
+        let first = UUID(), second = UUID()
+        let examples: [ProjectMaterialNavigation.Selection] = [
+            .init(), .init(ids: [first, second]), .init(ids: [first], groupID: group),
+            .init(ids: [first, second], groupID: group, wholeGroup: true)
+        ]
+        for selection in examples {
+            materialNavigation.selection = selection
+            for workspace in reordered {
+                let result = materialNavigation.selectWorkspace(workspace.rawValue, from: "library")
+                try check(result == workspace.rawValue && materialNavigation.selection == selection,
+                          "Navigation opens \(workspace.title) immediately and preserves the reveal target")
+                try check(materialNavigation.selectWorkspace("library", from: result) == "library",
+                          "Return to materials without changing the selected group")
             }
-            try check(request.operation.rawValue == workspace.rawValue,
-                      "The selected-photo request uses workspace identity, independent of display order")
-            _ = materialNavigation.selectWorkspace("longStitch", from: "library")
-            try check(materialNavigation.request?.id == request.id,
-                      "Repeated clicks do not replace a pending import request")
-            materialNavigation.consumeRequest(id: UUID())
-            try check(materialNavigation.request?.id == request.id,
-                      "A stale consumer cannot clear the current import request")
-            materialNavigation.consumeRequest(id: request.id)
-            try check(materialNavigation.request == nil && materialNavigation.selectionCount == 3,
-                      "Consuming a request preserves the selected photos for cancellation or retry")
-            _ = materialNavigation.selectWorkspace(workspace.rawValue, from: "library")
-            try check(materialNavigation.request?.id != request.id,
-                      "Clicking the same destination after cancellation creates a fresh request")
-            materialNavigation.consumeRequest(id: materialNavigation.request!.id)
         }
-        try check(materialNavigation.selectWorkspace("longStitch", from: "freeCanvas") == "longStitch"
-                  && materialNavigation.request == nil,
-                  "Switching between editors never resends a retained material selection")
-        try check(materialNavigation.selectWorkspace("library", from: "library") == "library"
-                  && materialNavigation.request == nil,
-                  "Clicking the current library segment does not dispatch photos")
+        try check(materialNavigation.selectWorkspace("longStitch", from: "freeCanvas") == "longStitch",
+                  "Editors can switch directly with a retained selection")
         for invalid in ["compression", "unknown"] {
-            try check(materialNavigation.selectWorkspace(invalid, from: "library") == "library"
-                      && materialNavigation.request == nil,
-                      "Retired or unknown destinations cannot receive selected photos")
+            try check(materialNavigation.selectWorkspace(invalid, from: "library") == "library",
+                      "Reject retired or unknown destinations")
         }
-        _ = materialNavigation.selectWorkspace("gridCollage", from: "library")
         materialNavigation.reset()
-        try check(materialNavigation.selectionCount == 0 && materialNavigation.request == nil,
-                  "Leaving a project or temporary session discards its selection and pending navigation")
+        try check(materialNavigation.selection == .init(), "A new project starts with no reveal target")
 
         let domain = "aoistitcher.grouping-guidance-tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!
@@ -205,10 +188,6 @@ import QuartzCore
         try check(!defaults.bool(forKey: AppPreferences.skipGroupingPromptKey),
                   "Restoring application defaults can bring grouping guidance back")
 
-        navigation.detach()
-        try check(window.toolbar === originalToolbar && window.titleVisibility == .visible &&
-                  window.toolbarStyle == .automatic,
-                  "Detaching restores this window's original toolbar and title presentation")
         return checks
     }
 }

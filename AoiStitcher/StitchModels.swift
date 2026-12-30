@@ -26,6 +26,7 @@ struct CropInfo: Equatable {
 struct OverlayWatermark: Identifiable, Equatable {
     let id = UUID()
     var image: NSImage
+    var sourceURL: URL? = nil
     var offset: CGSize = .zero
     var scale: CGFloat = 1.0
     var rotation: Double = 0.0
@@ -34,11 +35,20 @@ struct OverlayWatermark: Identifiable, Equatable {
 struct StitchItem: Identifiable, Equatable {
     let id = UUID()
     let url: URL
-    let image: NSImage
+    var image: NSImage
+    var source: PhotoSource? = nil
     var cropInfo: CropInfo?
     var watermarks: [OverlayWatermark] = []
     var croppedImage: NSImage?
     var displayImage: NSImage { return croppedImage ?? image }
+
+    func forEditing() async throws -> StitchItem {
+        guard let source else { return self }
+        let full = try await Task.detached(priority: .userInitiated) { try source.pixels() }.value
+        var copy = self
+        copy.image = NSImage(cgImage: full, size: source.size)
+        return copy
+    }
 
     // 💡 高性能缓存：专门为解决拖拽卡顿准备的长宽比例缓存
     var displayAspect: CGFloat {

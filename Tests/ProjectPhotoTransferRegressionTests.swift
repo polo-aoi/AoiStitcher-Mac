@@ -65,7 +65,7 @@ import AppKit
         secondRow.onDropAssets = { received.append(("second-handle", $0)) }
         func configure(_ board: RecordingPhotoTransferSource, selection: Set<UUID>) {
             board.configure(assets: assets, selection: selection, thumbnailSize: 96, viewZoom: 1,
-                            fitRequest: 0, thumbnails: [:], assetURLs: [:], badges: [:], operations: [], isActive: true)
+                            fitRequest: 0, thumbnails: [:], assetURLs: [:], operations: [], isActive: true)
         }
         for board in [materials, firstGroup, secondGroup] { configure(board, selection: []) }
         root.layoutSubtreeIfNeeded()
@@ -180,7 +180,7 @@ private final class FlippedPhotoTransferView: NSView {
     override var isFlipped: Bool { true }
 }
 
-@MainActor private final class TransferDraggingInfo: NSObject, NSDraggingInfo {
+@MainActor final class TransferDraggingInfo: NSObject, NSDraggingInfo {
     let draggingPasteboard: NSPasteboard
     var source: AnyObject?
     var draggingSource: Any? { source }

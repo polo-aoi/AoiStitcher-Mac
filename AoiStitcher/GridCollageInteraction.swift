@@ -240,8 +240,7 @@ final class GridCollageInteractionView: NSView {
             if event.type == .magnify {
                 factor = max(0.1, 1 + event.magnification)
             } else {
-                let sensitivity: CGFloat = event.hasPreciseScrollingDeltas ? 0.008 : 0.04
-                factor = exp(event.scrollingDeltaY * sensitivity)
+                factor = EditorScroll(event).gridZoom
             }
             store.selectSlot(slot.id)
             store.setScale(slot.transform.scale * factor, for: slot.id, viewport: frame.size)
@@ -331,7 +330,7 @@ final class GridCollageInteractionView: NSView {
                                                          transform: preview.slot.transform, fill: preview.slot.fill)
         image.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         NSGraphicsContext.restoreGraphicsState()
-        NSColor.controlAccentColor.setStroke()
+        AppPalette.nsAccent.setStroke()
         clip.lineWidth = 2
         clip.stroke()
     }

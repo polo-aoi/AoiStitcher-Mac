@@ -28,7 +28,7 @@ import AppKit
                            urls: [UUID: URL] = [:], size: CGFloat = 128) {
                 board.configure(assets: assets ?? [first, second], selection: [], thumbnailSize: size,
                                 viewZoom: 1, fitRequest: 0, thumbnails: images, assetURLs: urls,
-                                badges: [:], operations: [], isActive: true)
+                                operations: [], isActive: true)
             }
             configure([first.id: red])
             let initial = coloredPixels(in: board, color: .red)
@@ -93,7 +93,7 @@ import AppKit
         scroll.documentView = board
         func update(_ images: [UUID: NSImage]) {
             board.configure(assets: many, selection: [], thumbnailSize: 128, viewZoom: 1,
-                            fitRequest: 0, thumbnails: images, assetURLs: [:], badges: [:],
+                            fitRequest: 0, thumbnails: images, assetURLs: [:],
                             operations: [], isActive: true)
         }
         weak var oldImage: NSImage?

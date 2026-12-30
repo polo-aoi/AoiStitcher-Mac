@@ -6,8 +6,13 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		A01B00D00000000000000002 /* PublicAssets/BundledPapers in Resources */ = {isa = PBXBuildFile; fileRef = A01B00D00000000000000001 /* PublicAssets/BundledPapers */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
 		372C22EA2F7CCA8D004D2B43 /* AoiStitcher.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AoiStitcher.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A01B00D00000000000000001 /* PublicAssets/BundledPapers */ = {isa = PBXFileReference; lastKnownFileType = folder; path = PublicAssets/BundledPapers; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -33,6 +38,7 @@
 			isa = PBXGroup;
 			children = (
 				372C22EC2F7CCA8D004D2B43 /* AoiStitcher */,
+				A01B00D00000000000000001 /* PublicAssets/BundledPapers */,
 				372C22EB2F7CCA8D004D2B43 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -86,10 +92,10 @@
 				};
 			};
 			buildConfigurationList = 372C22E52F7CCA8D004D2B43 /* Build configuration list for PBXProject "AoiStitcher" */;
-			developmentRegion = en;
+			developmentRegion = "zh-Hans";
 			hasScannedForEncodings = 0;
 			knownRegions = (
-				en,
+				"zh-Hans",
 				Base,
 			);
 			mainGroup = 372C22E12F7CCA8D004D2B43;
@@ -109,6 +115,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A01B00D00000000000000002 /* PublicAssets/BundledPapers in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -250,10 +257,11 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 16;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDevelopmentRegion = "zh-Hans";
 				INFOPLIST_KEY_CFBundleDisplayName = AoiStitcher;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -281,10 +289,11 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 16;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDevelopmentRegion = "zh-Hans";
 				INFOPLIST_KEY_CFBundleDisplayName = AoiStitcher;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
 				LD_RUNPATH_SEARCH_PATHS = (
